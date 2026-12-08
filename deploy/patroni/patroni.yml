@@ -1,0 +1,50 @@
+# Node name/addresses come from PATRONI_NAME, PATRONI_RESTAPI_CONNECT_ADDRESS,
+# PATRONI_POSTGRESQL_CONNECT_ADDRESS (docker-compose.yml).
+scope: moneta
+namespace: /db/
+restapi:
+  listen: 0.0.0.0:8008
+etcd3:
+  hosts: etcd:2379
+bootstrap:
+  dcs:
+    ttl: 20
+    loop_wait: 2
+    retry_timeout: 5
+    maximum_lag_on_failover: 1048576
+    # PLAN D7/M2: one primary + 4 replicas, commit after ANY 3 applied it.
+    synchronous_mode: quorum
+    synchronous_node_count: 3
+    maximum_lag_on_syncnode: 67108864
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        synchronous_commit: remote_apply
+        wal_compression: lz4
+        wal_sender_timeout: 3s
+        tcp_keepalives_idle: 5
+        tcp_keepalives_interval: 2
+        tcp_keepalives_count: 3
+        hot_standby_feedback: "on"
+        max_standby_streaming_delay: 0
+        recovery_prefetch: try
+        timezone: UTC
+        max_connections: 300
+        shared_buffers: 256MB
+        shared_preload_libraries: pg_partman_bgw
+        pg_partman_bgw.interval: 3600
+        pg_partman_bgw.dbname: postgres
+        pg_partman_bgw.role: postgres
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+  pg_hba:
+    - host replication replicator 0.0.0.0/0 scram-sha-256
+    - host all all 0.0.0.0/0 scram-sha-256
+postgresql:
+  listen: 0.0.0.0:5432
+  data_dir: /var/lib/postgresql/data/pg
+  bin_dir: /usr/lib/postgresql/17/bin
+  authentication:
+    superuser: {username: postgres, password: postgres}
+    replication: {username: replicator, password: replicator}

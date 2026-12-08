@@ -1,0 +1,47 @@
+# Prometheus alert rules (PLAN §4). Metrics come from each role's --metrics-addr.
+groups:
+  - name: moneta
+    rules:
+      - alert: PartitionLag
+        expr: max by (partition) (moneta_partition_lag_ms) > 300
+        for: 1m
+        annotations: { summary: "Partition {{ $labels.partition }} lags {{ $value }} ms behind the log" }
+      - alert: SlowPartitionCommit
+        expr: max(moneta_batch_commit_seconds{quantile="0.95"}) > 0.040
+        for: 5m
+        annotations: { summary: "p95 batch commit above 40 ms: balance p95 budget at risk" }
+      - alert: RefundsUndecided
+        expr: sum(rate(moneta_refund_en_proceso_total[5m])) / sum(rate(moneta_refunds_total[5m])) > 0.001
+        for: 5m
+        annotations: { summary: "More than 0.1 % of refunds answered 202 en_proceso" }
+      - alert: PartitionHalted
+        expr: max by (partition) (moneta_partition_halted) == 1
+        annotations: { summary: "Partition {{ $labels.partition }} halted on a poison message — see README runbook" }
+      - alert: PartitionHaltedNearRetention
+        expr: max by (partition) (moneta_partition_halted) == 1
+        for: 3d
+        labels: { severity: page }
+        annotations: { summary: "Partition {{ $labels.partition }} halted for 3 days; Kafka retention is 7 days" }
+      - alert: PayoutStuckEnProceso
+        expr: increase(moneta_payout_en_proceso_alert_total[15m]) > 0
+        annotations: { summary: "A payout has been en_proceso at the payments API for more than 6 h" }
+      - alert: PayoutFailures
+        expr: increase(moneta_payout_fallida_total[1h]) > 0
+        annotations: { summary: "Dispersions failed (money restored and carried forward)" }
+      - alert: TransactionIdConflict
+        expr: increase(moneta_conflictos_total[15m]) > 0
+        annotations: { summary: "Producer reused a transaction_id with a different payload (see table conflictos)" }
+      - alert: FutureCorteIgnored
+        expr: increase(moneta_corte_future_ignored_total[1h]) > 0
+        annotations: { summary: "A dispersions instance sent a corte dated in the future (clock ahead?); it was ignored" }
+      - alert: ReplicaSkipped
+        expr: sum(rate(moneta_replica_skipped_total[5m])) > 0
+        for: 5m
+        annotations: { summary: "A read replica keeps failing acquire+fence within 150 ms and is being skipped" }
+      - alert: FewFutureLedgerPartitions
+        expr: min(moneta_ledger_future_partitions) < 2
+        annotations: { summary: "pg_partman has fewer than 2 future monthly partitions of transactions" }
+      - alert: IngestUnavailable
+        expr: sum(rate(moneta_ingest_unavailable_total[5m])) > 1
+        for: 5m
+        annotations: { summary: "Gateway answering 503 cola_no_disponible (Kafka acks > 500 ms)" }
