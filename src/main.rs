@@ -20,6 +20,10 @@ struct Cli {
     /// Primary (all writes). Add `?sslmode=verify-full` for TLS.
     #[arg(long, env = "DATABASE_URL", global = true)]
     database_url: Option<String>,
+    /// Max connections per Postgres pool. Defaults per role: processor 80, http 32 (primary and
+    /// each replica), dispersions 16. Size them against `max_connections` (PLAN §4).
+    #[arg(long, env = "DB_POOL_MAX", global = true)]
+    db_pool_max: Option<u32>,
     /// Prometheus metrics listener.
     #[arg(long, env = "METRICS_ADDR", global = true)]
     metrics_addr: Option<std::net::SocketAddr>,
@@ -46,7 +50,8 @@ enum Role {
         #[arg(long, env = "PAYMENTS_URL")]
         payments_url: String,
     },
-    /// Fake Accounts + Payments APIs for local runs.
+    /// Fake Accounts + Payments APIs for local runs (not in the production image).
+    #[cfg(feature = "fake-apis")]
     FakeApis {
         #[arg(long, default_value = "0.0.0.0:9100")]
         addr: String,
@@ -70,6 +75,7 @@ async fn main() -> Result<()> {
             .clone()
             .context("KAFKA_BROKERS (or --brokers) is required")
     };
+    let pool_max = |default: u32| cli.db_pool_max.unwrap_or(default);
     let database_url = || {
         cli.database_url
             .clone()
@@ -88,11 +94,15 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Role::Http { addr, replica_urls } => {
-            let db = db::Db::connect(&database_url()?, &replica_urls, 32).await?;
+            let db = db::Db::connect(&database_url()?, &replica_urls, pool_max(32)).await?;
             http::run(&addr, &brokers()?, db).await
         }
         Role::Processor => {
-            processor::run(brokers()?, db::pool(&database_url()?, 80, false).await?).await
+            processor::run(
+                brokers()?,
+                db::pool(&database_url()?, pool_max(80), false).await?,
+            )
+            .await
         }
         Role::Dispersions {
             accounts_url,
@@ -100,12 +110,13 @@ async fn main() -> Result<()> {
         } => {
             dispersions::run(
                 &brokers()?,
-                db::pool(&database_url()?, 16, false).await?,
+                db::pool(&database_url()?, pool_max(16), false).await?,
                 accounts_url,
                 payments_url,
             )
             .await
         }
+        #[cfg(feature = "fake-apis")]
         Role::FakeApis { addr, latency_ms } => dispersions::fake_apis(&addr, latency_ms).await,
     }
 }

@@ -2,15 +2,11 @@
 //! (bank account first, then payment). Each DB step is a short lock-first transaction;
 //! no lock is held across HTTP; backoff releases the lease.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use serde::{Deserialize, Serialize};
@@ -726,72 +722,91 @@ impl Worker {
 
 // ---------- fake external APIs (local runs and e2e) ----------
 
-#[derive(Default)]
-struct Fake {
-    payouts: Mutex<HashMap<String, (String, String)>>, // key → (payout_id, estado)
-}
+#[cfg(feature = "fake-apis")]
+pub use fake::fake_apis;
 
-/// Accounts + Payments fakes. Companies whose id contains `NoBank` have no account;
-/// ids containing `Fail` get `estado: error` from the payments API. `latency_ms` > 0 delays every
-/// response by a uniform random 0..=latency_ms.
-pub async fn fake_apis(addr: &str, latency_ms: u64) -> Result<()> {
-    async fn account(Path(company): Path<String>) -> Result<Json<Value>, StatusCode> {
-        if company.contains("NoBank") {
-            return Err(StatusCode::NOT_FOUND);
+#[cfg(feature = "fake-apis")]
+mod fake {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use uuid::Uuid;
+
+    use anyhow::Result;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+
+    #[derive(Default)]
+    struct Fake {
+        payouts: Mutex<HashMap<String, (String, String)>>, // key → (payout_id, estado)
+    }
+
+    /// Accounts + Payments fakes. Companies whose id contains `NoBank` have no account;
+    /// ids containing `Fail` get `estado: error` from the payments API. `latency_ms` > 0 delays every
+    /// response by a uniform random 0..=latency_ms.
+    pub async fn fake_apis(addr: &str, latency_ms: u64) -> Result<()> {
+        async fn account(Path(company): Path<String>) -> Result<Json<Value>, StatusCode> {
+            if company.contains("NoBank") {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let base = "01218000123456789";
+            let sum: u32 = base
+                .chars()
+                .zip([3, 7, 1].iter().cycle())
+                .map(|(c, w)| c.to_digit(10).unwrap_or(0) * w % 10)
+                .sum();
+            Ok(Json(json!({
+                "company_id": company, "clabe": format!("{base}{}", (10 - sum % 10) % 10),
+                "banco": "BBVA", "titular": "Comercio Ejemplo SA de CV", "actualizada_en": "2026-11-15T10:00:00-06:00"
+            })))
         }
-        let base = "01218000123456789";
-        let sum: u32 = base
-            .chars()
-            .zip([3, 7, 1].iter().cycle())
-            .map(|(c, w)| c.to_digit(10).unwrap_or(0) * w % 10)
-            .sum();
-        Ok(Json(json!({
-            "company_id": company, "clabe": format!("{base}{}", (10 - sum % 10) % 10),
-            "banco": "BBVA", "titular": "Comercio Ejemplo SA de CV", "actualizada_en": "2026-11-15T10:00:00-06:00"
-        })))
+        async fn create(State(f): State<Arc<Fake>>, Json(b): Json<Value>) -> Json<Value> {
+            let key = b["idempotency_key"].as_str().unwrap_or_default().to_owned();
+            let estado = if b["company_id"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Fail")
+            {
+                "error"
+            } else {
+                "ok"
+            };
+            let mut m = f.payouts.lock().expect("poisoned");
+            let (id, estado) = m
+                .entry(key)
+                .or_insert_with(|| (format!("po_{}", Uuid::new_v4().simple()), estado.into()))
+                .clone();
+            Json(
+                json!({ "payout_id": id, "estado": estado, "motivo": (estado == "error").then_some("rechazado_por_banco") }),
+            )
+        }
+        async fn status(State(f): State<Arc<Fake>>, Path(key): Path<String>) -> Json<Value> {
+            let m = f.payouts.lock().expect("poisoned");
+            Json(json!({ "estado": m.get(&key).map_or("no_encontrado", |(_, e)| e.as_str()) }))
+        }
+        let app = Router::new()
+            .route("/companies/{company_id}/bank-account", get(account))
+            .route("/payouts", post(create))
+            .route("/payouts/{key}", get(status))
+            .with_state(Arc::new(Fake::default()))
+            .layer(axum::middleware::from_fn(
+                move |req, next: axum::middleware::Next| async move {
+                    if latency_ms > 0 {
+                        let ms = (Uuid::new_v4().as_u128() % (latency_ms as u128 + 1)) as u64;
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    next.run(req).await
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(addr, "fake accounts + payments APIs listening");
+        axum::serve(listener, app).await?;
+        Ok(())
     }
-    async fn create(State(f): State<Arc<Fake>>, Json(b): Json<Value>) -> Json<Value> {
-        let key = b["idempotency_key"].as_str().unwrap_or_default().to_owned();
-        let estado = if b["company_id"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Fail")
-        {
-            "error"
-        } else {
-            "ok"
-        };
-        let mut m = f.payouts.lock().expect("poisoned");
-        let (id, estado) = m
-            .entry(key)
-            .or_insert_with(|| (format!("po_{}", Uuid::new_v4().simple()), estado.into()))
-            .clone();
-        Json(
-            json!({ "payout_id": id, "estado": estado, "motivo": (estado == "error").then_some("rechazado_por_banco") }),
-        )
-    }
-    async fn status(State(f): State<Arc<Fake>>, Path(key): Path<String>) -> Json<Value> {
-        let m = f.payouts.lock().expect("poisoned");
-        Json(json!({ "estado": m.get(&key).map_or("no_encontrado", |(_, e)| e.as_str()) }))
-    }
-    let app = Router::new()
-        .route("/companies/{company_id}/bank-account", get(account))
-        .route("/payouts", post(create))
-        .route("/payouts/{key}", get(status))
-        .with_state(Arc::new(Fake::default()))
-        .layer(axum::middleware::from_fn(
-            move |req, next: axum::middleware::Next| async move {
-                if latency_ms > 0 {
-                    let ms = (Uuid::new_v4().as_u128() % (latency_ms as u128 + 1)) as u64;
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                }
-                next.run(req).await
-            },
-        ));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(addr, "fake accounts + payments APIs listening");
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
 #[cfg(test)]

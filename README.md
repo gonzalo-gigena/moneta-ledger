@@ -38,6 +38,8 @@ curl -s localhost:8080/readyz -o /dev/null -w '%{http_code}\n'   # 200 when read
 
 Connection settings have no defaults, so a deploy missing one fails at start instead of reaching a local stack. Every flag is also an env var (see `--help`); `deploy/local.env` holds the compose values, and the chaos tests expect it loaded too.
 
+**Database users.** In production each role logs in as its own user in the group role from `migrations/0002_roles.sql` (`moneta_processor`, `moneta_dispersions`, `moneta_gateway`); only `migrate` uses the owner. Size pools with `DB_POOL_MAX` (PLAN §4).
+
 **TLS.** Postgres: add `?sslmode=verify-full` (and `sslrootcert=…`) to `DATABASE_URL` / `REPLICA_URLS`. Kafka: any `RDKAFKA_*` env var is passed to librdkafka as a property, e.g. `RDKAFKA_SECURITY_PROTOCOL=SASL_SSL`, `RDKAFKA_SASL_MECHANISM=SCRAM-SHA-512`, `RDKAFKA_SASL_USERNAME`, `RDKAFKA_SASL_PASSWORD`.
 
 Try it:

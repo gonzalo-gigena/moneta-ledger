@@ -28,6 +28,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
+[features]
+# Local stand-ins for the Accounts and Payments APIs; the production image builds without them.
+default = ["fake-apis"]
+fake-apis = []
+
 [dev-dependencies]
 proptest = "1"
 wiremock = "0.6"

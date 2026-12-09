@@ -236,6 +236,7 @@ Read role: `plan_cache_mode = force_custom_plan`.
 | Postgres | 1 primary (all writes) + 4 synchronous replicas (reads, ANY 3) |
 | Processors | ≥ 4, scale to 16 (auto-rebalanced, §3.3) |
 | Partition consumer target | ≥ 20 000 tx/s, lag < 200 ms during a single-company 5× burst |
+| Postgres connections | Each node allows 300 (`max_connections`). Primary: Σ processors × pool + Σ gateways × pool + dispersions × pool; each replica: Σ gateways × pool. Defaults (`DB_POOL_MAX` overrides): processor 80, gateway 32, dispersions 16. A processor holds about one connection per owned partition, so size it `ceil(64 / processors) + 8` (16 processors → 12; 4 → 24). Example: 4 processors × 24 + 4 gateways × 32 + 2 × 16 = 256 on the primary. |
 | Alerts | partition lag > 300 ms; p95 commit per partition > 40 ms; refund 202 rate > 0.1 %; payout `en_proceso` > 6 h; halted partition (and > 3 days); < 2 future ledger partitions |
 
 ## 5. Schema
@@ -387,6 +388,7 @@ p95 margin is thin; kept by M2 settings and the 40 ms commit alert. S11 records 
 | A12 | Because of A11, a stored-body re-POST rejected with 400/422 after `no_encontrado` is **not** resolved `fallida` and carried forward (that could pay twice). The money stays reserved, the payout stays `enviada` on a slow GET loop (5 min → 6 h), and `PayoutManualReview` pages. An operator settles it against the Payments API. A *first* POST rejected with 400/422 still reconciles with GET, as before. | Assumed (2026-12-08) |
 | A13 | **All dates are UTC.** "Available on day D" means the UTC date D. The cutoff for D runs at D 01:00 UTC every calendar day: no bank-holiday or SPEI calendar (a holiday payout is left to the Payments API to queue). The processor ignores a `corte` whose log time is before `fecha 01:00Z`, so a fast-clocked dispersions instance cannot close a day early. | Assumed (2026-12-08) |
 | A14 | **Recovery targets.** RPO = 0 for acknowledged writes while Kafka still holds them (7-day retention): Postgres can be rebuilt by replaying from the stored offsets. RTO ≤ 1 h. Backups with PITR (pgBackRest or WAL-G) are needed before production; a restore older than Kafka retention loses data. After a restore, payouts already sent are reconciled by GET (A11, A12), never re-sent blindly. | Assumed (2026-12-08), backups not built |
+| A16 | **Database roles.** Migration 0002 creates `moneta_processor`, `moneta_dispersions` and `moneta_gateway` (NOLOGIN) with only the grants each role needs; deploy creates one login user per process role in the matching group. `migrate` runs as the owner. `fake-apis` is a cargo feature left out of the production image. | Built (2026-12-08) |
 | A15 | **No authentication for now.** The gateway, Kafka and Postgres are reachable only from a trusted private network. Anyone on that network can post transactions, read every company, and write internal `corte`/`dispersion_resuelta` messages to Kafka. Revisit before any untrusted client or shared network. | Assumed (2026-12-08) |
 
 ## 9. Code layout (single crate)

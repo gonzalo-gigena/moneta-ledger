@@ -14,7 +14,11 @@ pub const BROKERS: &str = "localhost:19092,localhost:29092,localhost:39092";
 /// A database of its own, copied from a migrated template: no live processor or payout
 /// worker ever sees it. Call `drop` at the end (a failed test leaks `t_*`; `fresh_db` sweeps them).
 pub struct TestDb {
+    /// Superuser: setup and assertions.
     pub pool: PgPool,
+    /// Logged in as the least-privilege `moneta_processor` / `moneta_dispersions` (migration 0002).
+    pub processor: PgPool,
+    pub dispersions: PgPool,
     pub url: String,
     name: String,
 }
@@ -70,9 +74,20 @@ pub async fn fresh_db() -> TestDb {
     let url = db_url(&name);
     TestDb {
         pool: moneta::db::pool(&url, 8, false).await.unwrap(),
+        processor: moneta::db::pool(&role_url(&url, "moneta_processor"), 8, false)
+            .await
+            .unwrap(),
+        dispersions: moneta::db::pool(&role_url(&url, "moneta_dispersions"), 8, false)
+            .await
+            .unwrap(),
         url,
         name,
     }
+}
+
+/// `url` with the session switched to `role` at connect, so the test runs with only its grants.
+pub fn role_url(url: &str, role: &str) -> String {
+    format!("{url}?options=-c%20role%3D{role}")
 }
 
 pub fn db_url(name: &str) -> String {
@@ -82,6 +97,8 @@ pub fn db_url(name: &str) -> String {
 impl TestDb {
     pub async fn drop(self) {
         self.pool.close().await;
+        self.processor.close().await;
+        self.dispersions.close().await;
         let admin = moneta::db::pool(ADMIN_URL, 1, false).await.unwrap();
         sqlx::query(&format!(
             "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",

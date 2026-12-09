@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (production build, no fake APIs)
+        run: cargo clippy --release --no-default-features -- -D warnings
 
   test:
     runs-on: ubuntu-latest
