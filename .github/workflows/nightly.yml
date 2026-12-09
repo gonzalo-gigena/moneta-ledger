@@ -25,8 +25,7 @@ jobs:
       - name: End-to-end
         run: set -a; . deploy/local.env; set +a; cargo test --release --test e2e -- --ignored
       - name: Database tests (incl. Kafka-dependent d10)
-        # ponytail: d1_open_issues stays skipped until TESTING §10 decisions 2 and 3 are made.
-        run: cargo test --release --test db -- --ignored --skip d1_open_issues_report_total_equals_monto
+        run: cargo test --release --test db -- --ignored
       - name: Chaos
         run: set -a; . deploy/local.env; set +a; cargo test --release --test chaos -- --ignored --test-threads=1
       - name: Logs

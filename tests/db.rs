@@ -275,10 +275,10 @@ fn d1_sql_matches_oracle() {
     result.unwrap();
 }
 
-/// FAILS until TESTING §10 decisions 2 and 3 are made: an open bucket's report total equals its
-/// `monto` even right after an omitida carry, and an unpaid dispersion's CSV sums to its header.
+/// TESTING §10 decisions 2 and 3: an open bucket's report total equals its `monto` even right
+/// after an omitida carry, and an unpaid dispersion's CSV sums to its header.
 #[test]
-#[ignore = "needs the compose primary; known failure (TESTING §10)"]
+#[ignore = "needs the compose primary"]
 fn d1_open_issues_report_total_equals_monto() {
     let rt = rt();
     let db = rt.block_on(fresh_db());
