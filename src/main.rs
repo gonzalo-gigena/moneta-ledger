@@ -2,7 +2,7 @@
 
 use moneta::{db, dispersions, http, processor};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 #[global_allocator]
@@ -13,21 +13,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct Cli {
     #[command(subcommand)]
     role: Role,
-    #[arg(
-        long,
-        env = "KAFKA_BROKERS",
-        default_value = "localhost:19092,localhost:29092,localhost:39092",
-        global = true
-    )]
-    brokers: String,
-    /// Primary (all writes).
-    #[arg(
-        long,
-        env = "DATABASE_URL",
-        default_value = "postgres://postgres:postgres@localhost:15430/postgres",
-        global = true
-    )]
-    database_url: String,
+    /// Required by every role but `migrate` and `fake-apis`. No default: a missing setting fails
+    /// fast instead of silently reaching a local stack (local values: `deploy/local.env`).
+    #[arg(long, env = "KAFKA_BROKERS", global = true)]
+    brokers: Option<String>,
+    /// Primary (all writes). Add `?sslmode=verify-full` for TLS.
+    #[arg(long, env = "DATABASE_URL", global = true)]
+    database_url: Option<String>,
     /// Prometheus metrics listener.
     #[arg(long, env = "METRICS_ADDR", global = true)]
     metrics_addr: Option<std::net::SocketAddr>,
@@ -42,21 +34,16 @@ enum Role {
         #[arg(long, env = "HTTP_ADDR", default_value = "0.0.0.0:8080")]
         addr: String,
         /// LSN-fenced read replicas (comma separated).
-        #[arg(
-            long,
-            env = "REPLICA_URLS",
-            value_delimiter = ',',
-            default_value = "postgres://postgres:postgres@localhost:15431/postgres,postgres://postgres:postgres@localhost:15432/postgres,postgres://postgres:postgres@localhost:15433/postgres,postgres://postgres:postgres@localhost:15434/postgres,postgres://postgres:postgres@localhost:15435/postgres"
-        )]
+        #[arg(long, env = "REPLICA_URLS", value_delimiter = ',', required = true)]
         replica_urls: Vec<String>,
     },
     /// Partition owner: applies the ordered log to Postgres.
     Processor,
     /// 01:00 UTC cutoff trigger + payout worker.
     Dispersions {
-        #[arg(long, env = "ACCOUNTS_URL", default_value = "http://localhost:9100")]
+        #[arg(long, env = "ACCOUNTS_URL")]
         accounts_url: String,
-        #[arg(long, env = "PAYMENTS_URL", default_value = "http://localhost:9100")]
+        #[arg(long, env = "PAYMENTS_URL")]
         payments_url: String,
     },
     /// Fake Accounts + Payments APIs for local runs.
@@ -78,6 +65,16 @@ async fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    let brokers = || {
+        cli.brokers
+            .clone()
+            .context("KAFKA_BROKERS (or --brokers) is required")
+    };
+    let database_url = || {
+        cli.database_url
+            .clone()
+            .context("DATABASE_URL (or --database-url) is required")
+    };
     if let Some(addr) = cli.metrics_addr {
         metrics_exporter_prometheus::PrometheusBuilder::new()
             .with_http_listener(addr)
@@ -85,25 +82,25 @@ async fn main() -> Result<()> {
     }
     match cli.role {
         Role::Migrate => {
-            let pool = db::pool(&cli.database_url, 2, false).await?;
+            let pool = db::pool(&database_url()?, 2, false).await?;
             sqlx::migrate!().run(&pool).await?;
             tracing::info!("migrations applied");
             Ok(())
         }
         Role::Http { addr, replica_urls } => {
-            let db = db::Db::connect(&cli.database_url, &replica_urls, 32).await?;
-            http::run(&addr, &cli.brokers, db).await
+            let db = db::Db::connect(&database_url()?, &replica_urls, 32).await?;
+            http::run(&addr, &brokers()?, db).await
         }
         Role::Processor => {
-            processor::run(cli.brokers, db::pool(&cli.database_url, 80, false).await?).await
+            processor::run(brokers()?, db::pool(&database_url()?, 80, false).await?).await
         }
         Role::Dispersions {
             accounts_url,
             payments_url,
         } => {
             dispersions::run(
-                &cli.brokers,
-                db::pool(&cli.database_url, 16, false).await?,
+                &brokers()?,
+                db::pool(&database_url()?, 16, false).await?,
                 accounts_url,
                 payments_url,
             )

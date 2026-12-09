@@ -25,6 +25,7 @@ Needs Rust ≥ 1.88 and Docker (about 5 GB of RAM for the stack).
 ```sh
 docker compose up -d --build        # Postgres (Patroni, 1 primary + 4 replicas) + HAProxy + Kafka ×3
 cargo build --release
+set -a; . deploy/local.env; set +a    # connection settings for the compose stack
 B=target/release/moneta
 $B migrate
 $B fake-apis &                                  # :9100
@@ -35,7 +36,9 @@ $B dispersions --metrics-addr 127.0.0.1:9203 &
 curl -s localhost:8080/readyz -o /dev/null -w '%{http_code}\n'   # 200 when ready
 ```
 
-The defaults point at the compose ports. Every flag is also an env var (see `--help`).
+Connection settings have no defaults, so a deploy missing one fails at start instead of reaching a local stack. Every flag is also an env var (see `--help`); `deploy/local.env` holds the compose values, and the chaos tests expect it loaded too.
+
+**TLS.** Postgres: add `?sslmode=verify-full` (and `sslrootcert=…`) to `DATABASE_URL` / `REPLICA_URLS`. Kafka: any `RDKAFKA_*` env var is passed to librdkafka as a property, e.g. `RDKAFKA_SECURITY_PROTOCOL=SASL_SSL`, `RDKAFKA_SASL_MECHANISM=SCRAM-SHA-512`, `RDKAFKA_SASL_USERNAME`, `RDKAFKA_SASL_PASSWORD`.
 
 Try it:
 

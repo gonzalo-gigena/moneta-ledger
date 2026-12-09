@@ -17,7 +17,7 @@ use rdkafka::message::Message;
 use rdkafka::producer::Producer;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
-use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use rdkafka::{Offset, TopicPartitionList};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -62,8 +62,7 @@ impl App {
     /// Gateway state + the refund-decision listener task.
     pub fn new(brokers: &str, db: Db) -> Result<Arc<App>> {
         let producer = crate::producer(brokers, 500)?;
-        let decisions: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", brokers)
+        let decisions: StreamConsumer = crate::kafka_config(brokers)
             .set("group.id", "moneta-gateway") // never joined: assign only, no commits
             .set("enable.auto.commit", "false")
             .set("fetch.wait.max.ms", "5")

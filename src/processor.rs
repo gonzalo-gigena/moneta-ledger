@@ -12,7 +12,7 @@ use rdkafka::error::KafkaError;
 use rdkafka::message::{BorrowedMessage, Message, Timestamp};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::types::RDKafkaErrorCode;
-use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use rdkafka::{Offset, TopicPartitionList};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
@@ -175,8 +175,7 @@ async fn reread(s: &Shared, p: i32) -> Result<Option<i64>> {
 }
 
 fn consumer(brokers: &str, p: i32, offset: i64) -> Result<StreamConsumer> {
-    let c: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
+    let c: StreamConsumer = crate::kafka_config(brokers)
         .set("group.id", "moneta-processor") // required by librdkafka; never joined (assign only)
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
