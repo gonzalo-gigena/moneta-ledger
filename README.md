@@ -78,3 +78,26 @@ On one laptop running the whole stack, 1 000 tx/s gave a balance-visible p95 of 
 - **Payouts fetch the bank account first, then create the payout.** The idempotency key is tied to the dispersion, so it can never pay twice. A failed payout restores the money, and a payout still `en_proceso` keeps being polled instead of being guessed.
 
 Known limits (single primary, one consumer per company, no auth) are listed in `docs/PLAN.md` §11.
+
+## Runbook
+
+Alerts live in `deploy/alerts.yml`. `psql` below means the primary (`$DATABASE_URL`).
+
+**PartitionHalted** (poison message). The partition stopped at the bad offset; everything before it is committed and nothing after it is applied. Its companies' refunds answer `en_proceso`.
+1. Find it: the processor logs `PARTITION HALTED` with `partition`, `offset` and the reason.
+2. Read the message: `kafka-console-consumer.sh --topic ledger.commands --partition P --offset O --max-messages 1`.
+3. Fix the cause (deploy a fix and restart the owner) if the message is valid. Only if it can never be applied, skip it: the producer already got a 202 for it, so record it first (ticket with the payload), then `UPDATE partition_state SET next_offset = O + 1 WHERE partition = P;` The owner's next lease renewal fails, it lets go, and a processor resumes at `O + 1`.
+4. Kafka keeps messages 7 days; `PartitionHaltedNearRetention` pages at 3.
+
+**PartitionBacklogStuck / PartitionUnowned / NoProcessors.** Messages are waiting and the stored offset is not moving.
+1. `SELECT partition, next_offset, owner, lease_until, now() FROM partition_state WHERE partition = P;`
+2. No live lease: check that processors are running and can reach Postgres and Kafka. A new owner claims an expired lease within about 15 s.
+3. Live lease but no progress: the owner's logs show `batch failed; dropping cache and re-assigning` in a loop. A constraint or missing-partition error repeats forever; fix it (for example `SELECT partman.run_maintenance();` if a monthly ledger partition is missing) or treat it as poison above.
+
+**PayoutManualReview** (PLAN A12). A payout was not found at the Payments API and the identical re-send was rejected. The money stays reserved; the worker keeps asking the Payments API (every 5 min up to 6 h).
+1. `SELECT * FROM payouts WHERE dispersion_id = '…';` and look the idempotency key up with the Payments provider.
+2. Paid: nothing to do, the next check resolves it `pagada`. Not paid and never will be: tell the provider's support, then resolve it `fallida` by hand only after confirming no money left.
+
+**PayoutStuckEnProceso / PayoutFailures.** Check the Payments API status for the key; failures restore the money and carry it to the next dispersion automatically.
+
+**Primary failover.** Patroni promotes a replica; processors pause 10–30 s. Reads keep answering, fenced at the last WAL position the gateway saw (`moneta_read_lsn_fallback_total` rises during the window).

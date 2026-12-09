@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::message::{BorrowedMessage, Message, Timestamp};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -50,6 +50,7 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
         decisions,
     });
     let mut owned: HashMap<i32, (CancellationToken, JoinHandle<()>)> = HashMap::new();
+    let watch: Arc<BaseConsumer> = Arc::new(crate::kafka_config(&shared.brokers).create()?);
     let shutdown = crate::shutdown_signal();
     tokio::pin!(shutdown);
     for round in 0u64.. {
@@ -58,6 +59,12 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
             match db::future_ledger_partitions(&shared.pool).await {
                 Ok(n) => metrics::gauge!("moneta_ledger_future_partitions").set(n as f64),
                 Err(e) => tracing::warn!(error = %e, "partition count failed"),
+            }
+        }
+        if round % 5 == 0 {
+            // Seen from outside the owner, so a dead, stuck or unowned partition still shows up.
+            if let Err(e) = partition_health(&shared.pool, &watch).await {
+                tracing::warn!(error = %e, "partition health failed");
             }
         }
         owned.retain(|_, (_, h)| !h.is_finished());
@@ -75,6 +82,39 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
     for (_, (tok, h)) in owned.drain() {
         tok.cancel();
         let _ = h.await;
+    }
+    Ok(())
+}
+
+/// Every 10 s, from every processor: per partition, messages in Kafka not yet applied
+/// (`moneta_partition_backlog`), the stored offset (`moneta_partition_next_offset`) and whether a live lease covers it (`moneta_partition_unowned`).
+async fn partition_health(pool: &PgPool, watch: &Arc<BaseConsumer>) -> Result<()> {
+    let rows: Vec<(i32, i64, bool)> = sqlx::query_as(
+        "SELECT partition, next_offset, owner IS NULL OR lease_until < now() FROM partition_state",
+    )
+    .fetch_all(pool)
+    .await?;
+    let watch = watch.clone();
+    let highs = tokio::task::spawn_blocking(move || {
+        (0..PARTITIONS)
+            .map(|p| {
+                watch
+                    .fetch_watermarks(TOPIC_COMMANDS, p, Duration::from_secs(2))
+                    .map(|(_, high)| (p, high))
+            })
+            .collect::<Result<HashMap<i32, i64>, _>>()
+    })
+    .await??;
+    for (p, next, unowned) in rows {
+        let label = p.to_string();
+        if let Some(high) = highs.get(&p) {
+            metrics::gauge!("moneta_partition_backlog", "partition" => label.clone())
+                .set((high - next).max(0) as f64);
+        }
+        metrics::gauge!("moneta_partition_next_offset", "partition" => label.clone())
+            .set(next as f64);
+        metrics::gauge!("moneta_partition_unowned", "partition" => label)
+            .set(f64::from(u8::from(unowned)));
     }
     Ok(())
 }

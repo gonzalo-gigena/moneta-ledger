@@ -17,6 +17,22 @@ groups:
       - alert: PartitionHalted
         expr: max by (partition) (moneta_partition_halted) == 1
         annotations: { summary: "Partition {{ $labels.partition }} halted on a poison message — see README runbook" }
+      - alert: PartitionBacklogStuck
+        # Unapplied messages and the stored offset has not moved in 5 min (halted partitions have their own alert).
+        expr: (min by (partition) (moneta_partition_backlog) > 0 and max by (partition) (changes(moneta_partition_next_offset[5m])) == 0) unless max by (partition) (moneta_partition_halted) == 1
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "Partition {{ $labels.partition }} has {{ $value }} unapplied messages and is not draining (dead/stuck owner or error loop) — see README runbook" }
+      - alert: PartitionUnowned
+        expr: min by (partition) (moneta_partition_unowned) == 1
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "Partition {{ $labels.partition }} has no live lease: no processor is applying it" }
+      - alert: NoProcessors
+        expr: absent(moneta_partitions_owned) or sum(moneta_partitions_owned) == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "No processor is reporting: nothing is being applied and partition health is blind" }
       - alert: PartitionHaltedNearRetention
         expr: max by (partition) (moneta_partition_halted) == 1
         for: 3d
