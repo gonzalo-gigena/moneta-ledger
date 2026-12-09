@@ -58,6 +58,11 @@ groups:
         expr: sum(rate(moneta_replica_skipped_total[5m])) > 0
         for: 5m
         annotations: { summary: "A read replica keeps failing acquire+fence within 150 ms and is being skipped" }
+      - alert: WalArchiveFailing
+        expr: max(moneta_wal_archive_failing) == 1
+        for: 10m
+        labels: { severity: page }
+        annotations: { summary: "WAL archiving to backup storage keeps failing: point-in-time recovery is falling behind and WAL piles up on the primary — see README runbook" }
       - alert: FewFutureLedgerPartitions
         expr: min(moneta_ledger_future_partitions) < 2
         annotations: { summary: "pg_partman has fewer than 2 future monthly partitions of transactions" }

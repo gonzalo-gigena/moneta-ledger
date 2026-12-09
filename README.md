@@ -102,4 +102,8 @@ Alerts live in `deploy/alerts.yml`. `psql` below means the primary (`$DATABASE_U
 
 **PayoutStuckEnProceso / PayoutFailures.** Check the Payments API status for the key; failures restore the money and carry it to the next dispersion automatically.
 
+**WalArchiveFailing / backup job.** `SELECT * FROM pg_stat_archiver;` on the primary shows the failing segment; the archive retries on its own, so fix storage access (credentials, bucket, disk). The `backup` job logs `backup ok` once a day and `BACKUP FAILED` (retried in 10 min) otherwise: alert on that log line in your log pipeline.
+
+**Restore.** Drill monthly: `docker compose run --rm --no-deps --entrypoint restore-drill.sh backup` prints the restored row count and latest `procesada_en`. A real restore runs the same steps into the new cluster's data directory, with `recovery_target_time` set if needed. Then processors resume from the restored `partition_state.next_offset` and replay the rest from Kafka (7 days), and payouts in flight are reconciled by GET.
+
 **Primary failover.** Patroni promotes a replica; processors pause 10–30 s. Reads keep answering, fenced at the last WAL position the gateway saw (`moneta_read_lsn_fallback_total` rises during the window).

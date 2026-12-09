@@ -177,6 +177,15 @@ fn is_replay_conflict(e: &sqlx::Error) -> bool {
 }
 
 /// Monthly ledger partitions that start in the future.
+/// The primary's last WAL archive attempt failed (`pg_stat_archiver`, readable by any role).
+pub async fn wal_archive_failing(pool: &PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce(last_failed_time > coalesce(last_archived_time, '-infinity'), false) FROM pg_stat_archiver",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn future_ledger_partitions(pool: &PgPool) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT count(*) FROM partman.show_partitions('public.transactions') s,

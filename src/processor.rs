@@ -60,6 +60,11 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
                 Ok(n) => metrics::gauge!("moneta_ledger_future_partitions").set(n as f64),
                 Err(e) => tracing::warn!(error = %e, "partition count failed"),
             }
+            // PLAN A14: 1 while the last WAL archive attempt failed (WAL piles up on the primary).
+            match db::wal_archive_failing(&shared.pool).await {
+                Ok(f) => metrics::gauge!("moneta_wal_archive_failing").set(f64::from(u8::from(f))),
+                Err(e) => tracing::warn!(error = %e, "archiver status failed"),
+            }
         }
         if round % 5 == 0 {
             // Seen from outside the owner, so a dead, stuck or unowned partition still shows up.

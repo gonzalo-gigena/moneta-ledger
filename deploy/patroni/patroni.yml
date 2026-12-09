@@ -29,12 +29,19 @@ bootstrap:
         max_standby_streaming_delay: 0
         recovery_prefetch: try
         timezone: UTC
+        # PLAN A14: every WAL segment goes to object storage (WALG_* / AWS_* env), at least once a
+        # minute. A failing archive keeps WAL on disk and retries: loud, never silent loss.
+        # Applies at cluster bootstrap; on a running cluster use `patronictl edit-config`.
+        archive_mode: "on"
+        archive_command: "wal-g wal-push %p"
+        archive_timeout: 60
         max_connections: 300
         shared_buffers: 256MB
         shared_preload_libraries: pg_partman_bgw
         pg_partman_bgw.interval: 3600
         pg_partman_bgw.dbname: postgres
         pg_partman_bgw.role: postgres
+  post_bootstrap: /usr/local/bin/post-bootstrap.sh
   initdb:
     - encoding: UTF8
     - data-checksums

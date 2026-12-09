@@ -1,6 +1,32 @@
-# Local stack: Patroni (1 primary + 4 sync replicas, quorum ANY 3) + etcd + HAProxy, Kafka KRaft x3.
+# Local stack: Patroni (1 primary + 4 sync replicas, quorum ANY 3) + etcd + HAProxy, Kafka KRaft x3,
+# WAL-G backups to a shared volume and the daily backup job (PLAN A14).
 # Host ports: primary (via HAProxy) 15430, nodes pg1..pg5 15431..15435, Kafka 19092/29092/39092.
+# Backup storage for every node (archive_command) and the backup job. Locally a shared volume;
+# production sets WALG_S3_PREFIX / WALG_GS_PREFIX / WALG_AZ_PREFIX (+ credentials from the secret
+# manager) instead of WALG_FILE_PREFIX.
+x-walg: &walg
+  WALG_FILE_PREFIX: /backups
+  WALG_COMPRESSION_METHOD: zstd
+
 services:
+  backups-init:
+    image: busybox:1.37
+    command: [chown, "999:999", /backups]   # postgres uid in the image
+    volumes: [backups:/backups]
+
+  backup:
+    image: moneta-patroni
+    depends_on: [haproxy, backups-init]
+    entrypoint: [backup.sh]
+    volumes: [backups:/backups]
+    environment:
+      <<: *walg
+      PGHOST: haproxy
+      PGPORT: "5000"
+      PGDATABASE: postgres
+      PGUSER: replicator
+      PGPASSWORD: replicator
+
   etcd:
     image: quay.io/coreos/etcd:v3.5.17
     command: [etcd, --name=etcd, --listen-client-urls=http://0.0.0.0:2379, --advertise-client-urls=http://etcd:2379]
@@ -11,11 +37,13 @@ services:
     image: moneta-patroni
     hostname: pg1
     environment:
+      <<: *walg
       PATRONI_NAME: pg1
       PATRONI_RESTAPI_CONNECT_ADDRESS: pg1:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg1:5432
     ports: ["15431:5432"]
-    depends_on: [etcd]
+    depends_on: [etcd, backups-init]
+    volumes: [backups:/backups]
 
   pg2:
     build: deploy/patroni
@@ -23,11 +51,13 @@ services:
     image: moneta-patroni
     hostname: pg2
     environment:
+      <<: *walg
       PATRONI_NAME: pg2
       PATRONI_RESTAPI_CONNECT_ADDRESS: pg2:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg2:5432
     ports: ["15432:5432"]
-    depends_on: [etcd]
+    depends_on: [etcd, backups-init]
+    volumes: [backups:/backups]
 
   pg3:
     build: deploy/patroni
@@ -35,11 +65,13 @@ services:
     image: moneta-patroni
     hostname: pg3
     environment:
+      <<: *walg
       PATRONI_NAME: pg3
       PATRONI_RESTAPI_CONNECT_ADDRESS: pg3:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg3:5432
     ports: ["15433:5432"]
-    depends_on: [etcd]
+    depends_on: [etcd, backups-init]
+    volumes: [backups:/backups]
 
   pg4:
     build: deploy/patroni
@@ -47,11 +79,13 @@ services:
     image: moneta-patroni
     hostname: pg4
     environment:
+      <<: *walg
       PATRONI_NAME: pg4
       PATRONI_RESTAPI_CONNECT_ADDRESS: pg4:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg4:5432
     ports: ["15434:5432"]
-    depends_on: [etcd]
+    depends_on: [etcd, backups-init]
+    volumes: [backups:/backups]
 
   pg5:
     build: deploy/patroni
@@ -59,11 +93,13 @@ services:
     image: moneta-patroni
     hostname: pg5
     environment:
+      <<: *walg
       PATRONI_NAME: pg5
       PATRONI_RESTAPI_CONNECT_ADDRESS: pg5:8008
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg5:5432
     ports: ["15435:5432"]
-    depends_on: [etcd]
+    depends_on: [etcd, backups-init]
+    volumes: [backups:/backups]
 
   haproxy:
     image: haproxy:3.0
@@ -151,3 +187,6 @@ services:
         $$K --bootstrap-server $$B --create --if-not-exists --topic ledger.refund-decisions --partitions 8 --replication-factor 3 \
             --config min.insync.replicas=2 --config retention.ms=3600000
         echo topics ready
+
+volumes:
+  backups:
