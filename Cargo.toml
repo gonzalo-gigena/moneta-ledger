@@ -14,11 +14,11 @@ futures = "0.3"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 mimalloc = "0.1"
-rdkafka = { version = "0.40", features = ["tokio"] }
+rdkafka = { version = "0.40", features = ["tokio", "ssl-vendored"] }  # TLS + SASL (PLAIN/SCRAM)
 reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "uuid", "migrate", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "migrate", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
@@ -27,6 +27,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[features]
+# Local stand-ins for the Accounts and Payments APIs; the production image builds without them.
+default = ["fake-apis"]
+fake-apis = []
 
 [dev-dependencies]
 proptest = "1"

@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::message::{BorrowedMessage, Message, Timestamp};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::types::RDKafkaErrorCode;
-use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use rdkafka::{Offset, TopicPartitionList};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
@@ -28,6 +28,9 @@ use crate::model::{
 const BATCH_MAX: usize = 2_000;
 const BATCH_WINDOW: Duration = Duration::from_millis(5);
 const IDLE_RENEW: Duration = Duration::from_secs(5);
+/// Above this many cached companies the partition cache is dropped and rebuilt from SQL on demand.
+// ponytail: drop-all, not LRU; a hot partition past this pays one reload burst per overflow.
+const CACHE_MAX_COMPANIES: usize = 20_000;
 
 struct Shared {
     me: Uuid,
@@ -47,6 +50,7 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
         decisions,
     });
     let mut owned: HashMap<i32, (CancellationToken, JoinHandle<()>)> = HashMap::new();
+    let watch: Arc<BaseConsumer> = Arc::new(crate::kafka_config(&shared.brokers).create()?);
     let shutdown = crate::shutdown_signal();
     tokio::pin!(shutdown);
     for round in 0u64.. {
@@ -55,6 +59,17 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
             match db::future_ledger_partitions(&shared.pool).await {
                 Ok(n) => metrics::gauge!("moneta_ledger_future_partitions").set(n as f64),
                 Err(e) => tracing::warn!(error = %e, "partition count failed"),
+            }
+            // PLAN A14: 1 while the last WAL archive attempt failed (WAL piles up on the primary).
+            match db::wal_archive_failing(&shared.pool).await {
+                Ok(f) => metrics::gauge!("moneta_wal_archive_failing").set(f64::from(u8::from(f))),
+                Err(e) => tracing::warn!(error = %e, "archiver status failed"),
+            }
+        }
+        if round % 5 == 0 {
+            // Seen from outside the owner, so a dead, stuck or unowned partition still shows up.
+            if let Err(e) = partition_health(&shared.pool, &watch).await {
+                tracing::warn!(error = %e, "partition health failed");
             }
         }
         owned.retain(|_, (_, h)| !h.is_finished());
@@ -72,6 +87,39 @@ pub async fn run(brokers: String, pool: PgPool) -> Result<()> {
     for (_, (tok, h)) in owned.drain() {
         tok.cancel();
         let _ = h.await;
+    }
+    Ok(())
+}
+
+/// Every 10 s, from every processor: per partition, messages in Kafka not yet applied
+/// (`moneta_partition_backlog`), the stored offset (`moneta_partition_next_offset`) and whether a live lease covers it (`moneta_partition_unowned`).
+async fn partition_health(pool: &PgPool, watch: &Arc<BaseConsumer>) -> Result<()> {
+    let rows: Vec<(i32, i64, bool)> = sqlx::query_as(
+        "SELECT partition, next_offset, owner IS NULL OR lease_until < now() FROM partition_state",
+    )
+    .fetch_all(pool)
+    .await?;
+    let watch = watch.clone();
+    let highs = tokio::task::spawn_blocking(move || {
+        (0..PARTITIONS)
+            .map(|p| {
+                watch
+                    .fetch_watermarks(TOPIC_COMMANDS, p, Duration::from_secs(2))
+                    .map(|(_, high)| (p, high))
+            })
+            .collect::<Result<HashMap<i32, i64>, _>>()
+    })
+    .await??;
+    for (p, next, unowned) in rows {
+        let label = p.to_string();
+        if let Some(high) = highs.get(&p) {
+            metrics::gauge!("moneta_partition_backlog", "partition" => label.clone())
+                .set((high - next).max(0) as f64);
+        }
+        metrics::gauge!("moneta_partition_next_offset", "partition" => label.clone())
+            .set(next as f64);
+        metrics::gauge!("moneta_partition_unowned", "partition" => label)
+            .set(f64::from(u8::from(unowned)));
     }
     Ok(())
 }
@@ -175,8 +223,7 @@ async fn reread(s: &Shared, p: i32) -> Result<Option<i64>> {
 }
 
 fn consumer(brokers: &str, p: i32, offset: i64) -> Result<StreamConsumer> {
-    let c: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
+    let c: StreamConsumer = crate::kafka_config(brokers)
         .set("group.id", "moneta-processor") // required by librdkafka; never joined (assign only)
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
@@ -365,14 +412,14 @@ pub async fn apply_batch(
         .collect();
     work.known = db::load_known(&mut tx, &ids).await?;
     let mut need: Vec<String> = Vec::new();
-    let mut resolved: Vec<String> = Vec::new();
+    let mut resolved: Vec<(String, String)> = Vec::new(); // (company, dispersion)
     let mut max_corte = None;
     for m in &msgs {
         match &m.cmd {
             Command::Transaccion(t) => need.push(t.company_id.clone()),
             Command::DispersionResuelta(r) => {
                 need.push(r.company_id.clone());
-                resolved.push(r.dispersion_id.clone());
+                resolved.push((r.company_id.clone(), r.dispersion_id.clone()));
             }
             Command::Corte(c) => max_corte = max_corte.max(Some(c.fecha)),
         }
@@ -385,9 +432,19 @@ pub async fn apply_batch(
     need.retain(|c| !work.companies.contains_key(c));
     work.companies
         .extend(db::load_companies(&mut tx, &need).await?);
-    resolved.retain(|id| !work.companies.values().any(|c| c.closed.contains_key(id)));
-    if !resolved.is_empty() {
-        for d in db::load_dispersions(&mut tx, &resolved).await? {
+    // Resolutions are looked up by their company, not by scanning every cached one.
+    let missing: Vec<String> = resolved
+        .iter()
+        .filter(|(c, id)| {
+            !work
+                .companies
+                .get(c)
+                .is_some_and(|c| c.closed.contains_key(id))
+        })
+        .map(|(_, id)| id.clone())
+        .collect();
+    if !missing.is_empty() {
+        for d in db::load_dispersions(&mut tx, &missing).await? {
             if let Some(c) = work.companies.get_mut(&d.company_id)
                 && d.estado != crate::model::EstadoDsp::Proyectada
             {
@@ -453,7 +510,23 @@ pub async fn apply_batch(
         });
     }
     work.known.clear();
-    *cache = Some(work);
+    // Bound the cache: a resolved dispersion only matters to a redelivered resolution, which
+    // reloads it from SQL (above); past CACHE_MAX_COMPANIES the whole cache is rebuilt on demand.
+    for (c, id) in &resolved {
+        if let Some(c) = work.companies.get_mut(c)
+            && c.closed
+                .get(id)
+                .is_some_and(|d| d.estado != crate::model::EstadoDsp::Cerrada)
+        {
+            c.closed.remove(id);
+        }
+    }
+    if work.companies.len() > CACHE_MAX_COMPANIES {
+        metrics::counter!("moneta_partition_cache_dropped_total").increment(1);
+        *cache = None;
+    } else {
+        *cache = Some(work);
+    }
     Ok(Applied {
         halt: None,
         effects,

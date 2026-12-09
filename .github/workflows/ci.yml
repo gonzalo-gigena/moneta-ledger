@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (production build, no fake APIs)
+        run: cargo clippy --release --no-default-features -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -40,11 +42,9 @@ jobs:
           docker run -d --name pg -p 15430:5432 -e POSTGRES_PASSWORD=postgres moneta-pg postgres
           until docker exec pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
       - name: Database tests
-        # ponytail: skips the known TESTING §10 failure and the one test that needs Kafka;
-        # add a Kafka container here if d10 should run in CI.
+        # ponytail: skips the one test that needs Kafka; add a Kafka container here if d10 should run in CI.
         run: >-
           cargo test --test db -- --ignored
-          --skip d1_open_issues_report_total_equals_monto
           --skip d10_latched_resolution_republished_identically
 
   docker:

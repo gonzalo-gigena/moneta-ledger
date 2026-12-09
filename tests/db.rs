@@ -84,6 +84,36 @@ fn cents(s: &str) -> i64 {
     if neg { -v } else { v }
 }
 
+// ---------- D13: least-privilege roles (migration 0002) ----------
+
+/// The roles can do their job (D1 feeds as `moneta_processor` and reads as `moneta_gateway`; the
+/// payout tests run the worker as `moneta_dispersions`) and nothing outside it.
+#[tokio::test]
+#[ignore = "needs the compose primary"]
+async fn d13_roles_cannot_write_outside_their_job() {
+    let db = fresh_db().await;
+    let gateway = db::pool(&role_url(&db.url, "moneta_gateway"), 1, false)
+        .await
+        .unwrap();
+    for (pool, sql) in [
+        (
+            &gateway,
+            "UPDATE partition_state SET next_offset = next_offset",
+        ),
+        (&gateway, "DELETE FROM transactions"),
+        (&db.dispersions, "UPDATE dispersions SET estado = estado"),
+        (&db.dispersions, "DELETE FROM payouts"),
+        (&db.processor, "DELETE FROM transactions"),
+        (&db.processor, "UPDATE payouts SET intentos = intentos"),
+    ] {
+        let e = sqlx::query(sql).execute(pool).await.unwrap_err();
+        assert!(e.to_string().contains("permission denied"), "{sql}: {e}");
+    }
+    assert!(db::future_ledger_partitions(&db.processor).await.unwrap() >= 2);
+    gateway.close().await;
+    db.drop().await;
+}
+
 // ---------- D1: what the processor writes and what the report selects == the pure oracle ----------
 
 /// `open_issues`: also assert the two properties that fail today (TESTING §10 decisions 2 and 3).
@@ -98,7 +128,7 @@ async fn d1_case(
     let me = Uuid::new_v4();
     let msgs = history(ops, start());
     db.reset(0, me, start().pred_opt().unwrap()).await;
-    feed(&db.pool, me, 0, &msgs, batch, None).await;
+    feed(&db.processor, me, 0, &msgs, batch, None).await;
     let (p, model) = pure(&msgs, start());
 
     // stored state == the folded pure effects
@@ -227,7 +257,7 @@ async fn d1_case(
 fn d1_sql_matches_oracle() {
     let rt = rt();
     let db = rt.block_on(fresh_db());
-    let base = rt.block_on(serve_reads(&db.url));
+    let base = rt.block_on(serve_reads(&role_url(&db.url, "moneta_gateway")));
     let http = reqwest::Client::new();
     let mut runner = TestRunner::new(Config {
         cases: std::env::var("D1_CASES").map_or(30, |v| v.parse().unwrap()),
@@ -245,14 +275,14 @@ fn d1_sql_matches_oracle() {
     result.unwrap();
 }
 
-/// FAILS until TESTING §10 decisions 2 and 3 are made: an open bucket's report total equals its
-/// `monto` even right after an omitida carry, and an unpaid dispersion's CSV sums to its header.
+/// TESTING §10 decisions 2 and 3: an open bucket's report total equals its `monto` even right
+/// after an omitida carry, and an unpaid dispersion's CSV sums to its header.
 #[test]
-#[ignore = "needs the compose primary; known failure (TESTING §10)"]
+#[ignore = "needs the compose primary"]
 fn d1_open_issues_report_total_equals_monto() {
     let rt = rt();
     let db = rt.block_on(fresh_db());
-    let base = rt.block_on(serve_reads(&db.url));
+    let base = rt.block_on(serve_reads(&role_url(&db.url, "moneta_gateway")));
     let http = reqwest::Client::new();
     let mut runner = TestRunner::new(Config {
         cases: 30,
@@ -1019,7 +1049,7 @@ mod payouts {
             .await;
         mount_post(&s, "cmp_recrej", ResponseTemplate::new(422), 1).await;
 
-        let w = dead(&db.pool, &s.uri());
+        let w = dead(&db.dispersions, &s.uri());
         let claimed = w.claim().await.unwrap();
         assert_eq!(claimed.len(), ids.len());
         w.work(claimed).await;
@@ -1100,7 +1130,13 @@ mod payouts {
         );
         assert_eq!(
             st("cmp_recrej").await,
-            resolved("enviada", 2, "fallida", Some("payout_rechazado"), None)
+            pending(
+                "enviada",
+                2,
+                1,
+                Some("payout_rechazado 422: revision_manual")
+            ),
+            "a rejected re-POST is parked for manual review, never failed and carried"
         );
         let stored: String =
             sqlx::query_scalar("SELECT request_body FROM payouts WHERE dispersion_id=$1")
@@ -1147,8 +1183,8 @@ mod payouts {
             seed(&db.pool, &format!("cmp_l{i}"), past, None).await;
         }
         let (w1, w2) = (
-            dead(&db.pool, "http://127.0.0.1:9"),
-            dead(&db.pool, "http://127.0.0.1:9"),
+            dead(&db.dispersions, "http://127.0.0.1:9"),
+            dead(&db.dispersions, "http://127.0.0.1:9"),
         );
         let (a, b) = tokio::join!(w1.claim(), w2.claim());
         let (a, b) = (a.unwrap(), b.unwrap());
@@ -1175,7 +1211,7 @@ mod payouts {
         .execute(&db.pool)
         .await
         .unwrap();
-        let w3 = dead(&db.pool, "http://127.0.0.1:9");
+        let w3 = dead(&db.dispersions, "http://127.0.0.1:9");
         assert_eq!(
             w3.claim()
                 .await
@@ -1229,7 +1265,7 @@ mod payouts {
         )
         .await;
 
-        let w1 = worker(&db.pool, &s.uri(), BROKERS, &topic);
+        let w1 = worker(&db.dispersions, &s.uri(), BROKERS, &topic);
         let c = w1.claim().await.unwrap();
         w1.work(c).await;
         // crash between publish and the bookkeeping that follows it: due again, lease expired
@@ -1238,7 +1274,7 @@ mod payouts {
             .execute(&db.pool)
             .await
             .unwrap();
-        let w2 = worker(&db.pool, &s.uri(), BROKERS, &topic);
+        let w2 = worker(&db.dispersions, &s.uri(), BROKERS, &topic);
         let c = w2.claim().await.unwrap();
         assert_eq!(c.len(), 1);
         w2.work(c).await;

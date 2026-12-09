@@ -128,9 +128,11 @@ README already records numbers. Keep only loadgen during a primary failover (= R
 
 **2. Report of an open bucket right after an omitida carry.** Carries from `omitida` get `at_seq = seq + 1` (PLAN I6), so until the company's next ledger row the open bucket's report excludes the carried amount: `/dispersions` says −0.01, the report says 0 rows / 0.00. `seq + 1` exists to keep a resumed download consistent, because a `corte` writes no ledger row and `hwm` does not move. Fixing it needs a snapshot marker that moves at a `corte` (e.g. `cerrado_hasta` in the cursor: a CONTRACTS §5 change).
 
+**Decided: fresh report includes every carry.** A fresh report of a `proyectada` dispersion includes every carried-in dispersion, whatever its `at_seq`. A resumed download that meets a carry with `at_seq` past its cursor's `snapshot_seq` gets 422 `cursor_invalido` and restarts; no cursor change.
+
 **3. Reports of `omitida` / `fallida` dispersions.** Flattening re-points their carried-in members to the final target, so their CSV holds only their own rows while `X-Monto-Total` is the stored `monto` (which includes what was carried through them). No money is paid on these, but the report contradicts its header. Options: header = own rows for unpaid estados, or stop flattening.
 
-`d1_open_issues_report_total_equals_monto` fails until 2 and 3 are decided.
+**Decided: header = own rows.** For `omitida` / `fallida`, `X-Monto-Total` and `X-Transacciones` are the sums of the rows the report lists; `pagada` / `cerrada` keep the stored `monto`. `d1_open_issues_report_total_equals_monto` pins 2 and 3.
 
 **4. A frozen replica costs reads 2 s** (R1). The fence never serves stale data, but each read round-robined onto a frozen replica waits the pool's 2 s `acquire_timeout` before moving on: p95/p99 = 2 s with 1 of 4 replicas frozen (budget: 500 ms). **Fixed:** `Db::read_at` bounds acquire + fence per replica (150 ms) and skips a replica that timed out for 5 s (`moneta_replica_skipped_total`). Re-measure R1.
 
@@ -159,7 +161,7 @@ Code changes to make the plan testable: `src/lib.rs` (main.rs is the CLI only); 
 | Layer | Tests | Result |
 |---|---|---|
 | L0 | C1–C5, C7–C10 (+ C9/C10 invariants in the 300-case proptest, 8 companies, multi-date cortes, late duplicate resolutions) | all pass |
-| L1 | D1, D2, D3, D4, D5, D6+D7+D9, D8, D10, D11, D12, P5/C11, P8 | all pass; `d1_open_issues…` fails (§10.2, §10.3). Mutation-checked: D10 (motivo), D11 (prev bounds) fail when the code is broken back |
+| L1 | D1, D2, D3, D4, D5, D6+D7+D9, D8, D10, D11, D12, P5/C11, P8 | all pass (`d1_open_issues…` since §10.2, §10.3 were decided). Mutation-checked: D10 (motivo), D11 (prev bounds) fail when the code is broken back |
 | L4 | 4 existing + H6 order, H4 resume-across-corte 422, H4 200k-row stream | all pass |
 | L2 | R1 frozen replica: never stale, **p99 2 s** (§10.4) · R2: worst commit stall 326 ms with 2 of 4 replicas stopped (A10's ~5 s did not materialise) · R3 conflict retried · R4 primary killed under 500 tx/s: 18 112/18 112, 0 gaps | R1 fails on latency |
 | L3 | P1 20× kill -9 under 1 000 tx/s: 45 121/45 121, 0 gaps · P2 zombie · P3 1→2→1 (≤ 10 s) · P4 halt + resume | all pass |

@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="590" viewBox="0 0 1200 590" role="img" aria-label="Producers post to the stateless HTTP gateway, which publishes to the ledger.commands Kafka topic. Processors consume each partition in order and commit batches to the Postgres primary, which replicates synchronously to three of four replicas. The gateway serves reads from replicas behind an LSN fence and receives refund decisions back from processors on a second topic. The dispersions role publishes cutoffs and payout results to the same log and calls the external Accounts and Payments APIs." font-family="Hanken Grotesk, system-ui, sans-serif" font-size="12">
+  <title>Moneta Ledger architecture</title>
+  <rect width="1200" height="590" fill="#0a2540"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8fd3ff"/></marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff5c8a"/></marker>
+  </defs>
+
+  <g fill="#0f3257" stroke="#8fd3ff" stroke-opacity=".55">
+    <rect x="20" y="70" width="150" height="64" rx="6"/>
+    <rect x="20" y="226" width="150" height="64" rx="6"/>
+    <rect x="240" y="50" width="200" height="250" rx="8" stroke="#ff5c8a" stroke-opacity="1"/>
+    <rect x="510" y="22" width="240" height="288" rx="8" fill="none" stroke-dasharray="4 4"/>
+    <rect x="530" y="56" width="200" height="124" rx="6" stroke="#ff5c8a" stroke-opacity="1"/>
+    <rect x="530" y="205" width="200" height="85" rx="6"/>
+    <rect x="820" y="40" width="200" height="100" rx="8"/>
+    <rect x="820" y="190" width="200" height="110" rx="8" stroke="#ff5c8a" stroke-opacity="1"/>
+    <rect x="1070" y="40" width="120" height="44" rx="6" stroke-dasharray="4 4"/>
+    <rect x="1070" y="96" width="120" height="44" rx="6" stroke-dasharray="4 4"/>
+    <rect x="240" y="370" width="780" height="200" rx="8" fill="none" stroke-dasharray="4 4"/>
+    <rect x="830" y="420" width="170" height="120" rx="6" stroke="#ff5c8a" stroke-opacity="1"/>
+    <g id="rep"><rect x="260" y="460" width="110" height="60" rx="6"/></g>
+    <use href="#rep" x="125"/><use href="#rep" x="250"/><use href="#rep" x="375"/>
+  </g>
+
+  <!-- partition stripes -->
+  <g fill="#ff5c8a" fill-opacity=".35">
+    <rect x="545" y="140" width="9" height="26"/><rect x="556" y="140" width="9" height="26"/><rect x="567" y="140" width="9" height="26"/><rect x="578" y="140" width="9" height="26"/><rect x="589" y="140" width="9" height="26"/><rect x="600" y="140" width="9" height="26"/><rect x="611" y="140" width="9" height="26"/><rect x="622" y="140" width="9" height="26"/>
+    <rect x="633" y="140" width="9" height="26"/><rect x="644" y="140" width="9" height="26"/><rect x="655" y="140" width="9" height="26"/><rect x="666" y="140" width="9" height="26"/><rect x="677" y="140" width="9" height="26"/><rect x="688" y="140" width="9" height="26"/><rect x="699" y="140" width="9" height="26"/>
+  </g>
+
+  <g fill="#fff" font-weight="600" font-size="14">
+    <text x="95" y="98" text-anchor="middle">Producer service</text>
+    <text x="95" y="254" text-anchor="middle">Read clients</text>
+    <text x="256" y="78">moneta http</text>
+    <text x="545" y="82">ledger.commands</text>
+    <text x="545" y="230">ledger.refund-decisions</text>
+    <text x="836" y="68">moneta dispersions</text>
+    <text x="836" y="218">moneta processor</text>
+    <text x="1130" y="66" text-anchor="middle" font-size="13">Accounts API</text>
+    <text x="1130" y="122" text-anchor="middle" font-size="13">Payments API</text>
+    <text x="846" y="446">primary</text>
+    <text x="276" y="486">replica 1</text><text x="401" y="486">replica 2</text><text x="526" y="486">replica 3</text><text x="651" y="486">replica 4</text>
+  </g>
+  <g fill="#8fd3ff">
+    <text x="95" y="118" text-anchor="middle">HTTPS JSON</text>
+    <text x="95" y="274" text-anchor="middle">balance, dispersions, CSV</text>
+    <text x="256" y="96">N stateless instances</text>
+    <text x="256" y="130" fill="#fff">validate (strict, 4xx)</text>
+    <text x="256" y="152" fill="#fff">xxh3(company_id) % 64</text>
+    <text x="256" y="174" fill="#fff">produce acks=all, then 202</text>
+    <text x="256" y="196" fill="#fff">refund waiter, up to 950 ms</text>
+    <text x="256" y="218" fill="#fff">LSN-fenced reads</text>
+    <text x="256" y="240" fill="#fff">CSV report, keyset pages</text>
+    <text x="520" y="40">Kafka KRaft ×3 · RF 3 · min ISR 2</text>
+    <text x="545" y="100">64 partitions · key = company</text>
+    <text x="545" y="118">LogAppendTime · 7 d retention</text>
+    <text x="545" y="248">8 partitions · 1 h retention</text>
+    <text x="545" y="266">read from the end, no group</text>
+    <text x="836" y="88">01:00 UTC corte to all 64</text>
+    <text x="836" y="106">payout worker, SKIP LOCKED</text>
+    <text x="836" y="124">exactly one result each</text>
+    <text x="836" y="238">M instances · Postgres leases</text>
+    <text x="836" y="256">one lock-first tx per batch</text>
+    <text x="836" y="274">halts a partition on poison</text>
+    <text x="846" y="466">all writes</text>
+    <text x="846" y="484">via HAProxy /primary</text>
+    <text x="846" y="502">pg_partman, monthly</text>
+    <text x="520" y="394">Postgres · Patroni + etcd</text>
+    <text x="276" y="506">reads</text><text x="401" y="506">reads</text><text x="526" y="506">reads</text><text x="651" y="506">reads</text>
+    <text x="256" y="556">Failover promotes a quorum replica, which already holds every commit.</text>
+  </g>
+
+  <!-- write path (pink) -->
+  <g stroke="#ff5c8a" stroke-width="2" fill="none" marker-end="url(#p)">
+    <path d="M170 102H238"/>
+    <path d="M440 100H528"/>
+    <path d="M730 160H772V222H818"/>
+    <path d="M915 300V418"/>
+  </g>
+  <g fill="#ff5c8a">
+    <text x="204" y="94" text-anchor="middle">POST</text>
+    <text x="484" y="92" text-anchor="middle">produce</text>
+    <text x="779" y="196">batch</text>
+    <text x="923" y="350">batch + offset</text>
+    <text x="923" y="366">in one commit</text>
+  </g>
+
+  <!-- other routes (sky) -->
+  <g stroke="#8fd3ff" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M170 258H238"/>
+    <path d="M530 250H442"/>
+    <path d="M820 270H732"/>
+    <path d="M820 80H732"/>
+    <path d="M1020 62H1068"/>
+    <path d="M1020 118H1068"/>
+    <path d="M1020 130H1045V470H1002"/>
+    <path d="M280 300V458"/>
+    <path d="M830 440H800V430H315V458M440 430V458M565 430V458M690 430V458" stroke-dasharray="5 3"/>
+  </g>
+  <g fill="#8fd3ff">
+    <text x="204" y="250" text-anchor="middle">GET</text>
+    <text x="486" y="242" text-anchor="middle">decision</text>
+    <text x="776" y="262" text-anchor="middle">decision</text>
+    <text x="776" y="72" text-anchor="middle">corte</text>
+    <text x="776" y="96" text-anchor="middle">resuelta</text>
+    <text x="1053" y="290">payout</text>
+    <text x="1053" y="306">leases</text>
+    <text x="288" y="350">fenced</text>
+    <text x="288" y="366">reads</text>
+    <text x="460" y="422">WAL, remote_apply, ANY 3 of 4</text>
+  </g>
+</svg>

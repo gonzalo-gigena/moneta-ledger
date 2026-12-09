@@ -298,7 +298,7 @@ Metadata (cheap; call first).
 ### 5.2 `GET /v1/companies/{company_id}/dispersions/{dispersion_id}/report.csv[?despues_de=<cursor>]`
 
 - `200`, `Content-Type: text/csv; charset=utf-8`, `Transfer-Encoding: chunked`, `Content-Disposition: attachment; filename="<dispersion_id>.csv"`.
-- Headers sent before body: `X-Monto-Total` (Importe), `X-Transacciones`, `X-Estado`, `X-Snapshot-Seq`. The snapshot is the company's last `seq` read atomically with the dispersion amount; only rows with `seq ≤ X-Snapshot-Seq` are streamed, so `Σ monto (rows) == X-Monto-Total` even for `proyectada` under concurrent writes.
+- Headers sent before body: `X-Monto-Total` (Importe), `X-Transacciones`, `X-Estado`, `X-Snapshot-Seq`. The snapshot is the company's last `seq` read atomically with the dispersion amount; only rows with `seq ≤ X-Snapshot-Seq` are streamed, so `Σ monto (rows) == X-Monto-Total` even for `proyectada` under concurrent writes. For an unpaid dispersion (`omitida`, `fallida`) `X-Monto-Total` / `X-Transacciones` are the sums of its own rows: what was carried through it is reported by the dispersion that received it. A fresh report of a `proyectada` dispersion includes every carried-in dispersion.
 - Columns (header row always present, even on resume):
 
 ```
@@ -316,7 +316,7 @@ transaction_id,tipo,monto,fecha_creacion,fecha_disponibilidad,dispersion_id,seq
 | order | per dispersion in the chain (carried-in first, oldest first): first rows whose available date came due since the previous cut (by `fecha_efectiva`, then `seq`), then rows since the previous cut (by `seq`) |
 
 - **Resume**: the client resumes after the last full line it received with `despues_de=<snapshot_seq>:<dispersion_id>:<fecha_efectiva|->:<seq>` (snapshot from the header; `fecha_efectiva` for rows of the "came due" part, `-` otherwise; the rest from that line). Valid for every `estado`: ledger rows are insert-only and rows `≤ snapshot_seq` never change. The resumed response repeats the original snapshot headers, recomputed from carries recorded at or before `snapshot_seq`, so totals still match. For closed dispersions `snapshot_seq` is the dispersion's stored `hasta_seq`.
-- Malformed cursor → 422 `cursor_invalido`. Unknown dispersion → 404. Dispersion of a different company → 404.
+- Malformed cursor, or a `proyectada` dispersion that received a carry after `snapshot_seq` (an `omitida` carry is recorded past the company's last `seq`), → 422 `cursor_invalido`: restart the download without `despues_de`. Unknown dispersion → 404. Dispersion of a different company → 404.
 - Served from LSN-fenced read replicas with keyset pages of 10 000 rows (short queries; a page cancelled by a replay conflict is retried transparently).
 
 ---
@@ -339,7 +339,7 @@ Cluster: 3 brokers, `replication.factor=3`, `min.insync.replicas=2`, `unclean.le
 | Key | `company_id` |
 | Partition | **set explicitly by our producers**: `xxh3_64(company_id) % 64` — not Kafka's default partitioner. Immutable: changing it requires an offline migration. |
 | Retention | 7 days (replay window); ledger truth lives in Postgres. Consumers use `auto.offset.reset=error`: a stored offset outside retention halts the partition, never skips. |
-| Timestamps | `message.timestamp.type=LogAppendTime`; the processor derives `procesada_en` from it and rejects a `corte` whose `fecha` is after the log date. |
+| Timestamps | `message.timestamp.type=LogAppendTime`; the processor derives `procesada_en` from it and ignores a `corte` whose log time is before `fecha` 01:00 UTC (PLAN A13). |
 | Producer | `enable.idempotence=true`, `acks=all`, `linger.ms=1`, `compression.type=lz4`, `message.timeout.ms=500` (gateway) |
 | Encoding | JSON, `v` = schema version; unknown `v` → processor halts that partition and alerts (never skips) |
 
@@ -427,7 +427,7 @@ Validation of the 200 body:
 |---|---|
 | 2xx `estado: ok` | resolve `pagada` (store `payout_id`) |
 | 2xx `estado: error` | resolve `fallida` (`payout_error: <motivo>`) |
-| timeout / 5xx / connection error / unparseable / 4xx | **unknown** → reconcile with GET (never re-POST blindly). If GET says `no_encontrado` and the stored-body re-POST returns 400/422 again → `fallida` (`payout_rechazado`) + alert. |
+| timeout / 5xx / connection error / unparseable / 4xx | **unknown** → reconcile with GET (never re-POST blindly). If GET says `no_encontrado` and the stored-body re-POST returns 400/422 → stays `enviada` with the money reserved, slow GET loop, `PayoutManualReview` page (PLAN A12). Never `fallida`, never carried. |
 
 ### `GET /payouts/{idempotency_key}` — timeout 5 s, backoff 2 s → 5 min
 

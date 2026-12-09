@@ -1,0 +1,38 @@
+name: Nightly
+
+# The suites that need the whole stack (README "Test it"): end-to-end, Kafka-dependent db tests and
+# chaos. 03:00 UTC keeps clear of the 01:00 cutoff. Also runnable by hand from the Actions tab.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --all-targets --examples
+      - name: Start the stack and every role
+        run: scripts/stack.sh
+      - name: End-to-end
+        run: set -a; . deploy/local.env; set +a; cargo test --release --test e2e -- --ignored
+      - name: Database tests (incl. Kafka-dependent d10)
+        run: cargo test --release --test db -- --ignored
+      - name: Chaos
+        run: set -a; . deploy/local.env; set +a; cargo test --release --test chaos -- --ignored --test-threads=1
+      - name: Logs
+        if: failure()
+        run: |
+          tail -n 200 stack-logs/*.log
+          docker compose logs --tail 200
+      - name: Stop
+        if: always()
+        run: scripts/stack.sh down

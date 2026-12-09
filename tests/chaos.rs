@@ -364,10 +364,28 @@ async fn r3_replay_conflict_is_retried() {
     db.drop().await;
 }
 
-/// R4: kill the primary under load → promotion; nothing acked is lost or doubled.
+/// R4: kill the primary under load → promotion; nothing acked is lost or doubled, and reads
+/// keep answering through the failover (PLAN §7), fenced at the last WAL position seen.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "chaos: needs the stack"]
 async fn r4_primary_failover_under_load() {
+    let c = reqwest::Client::new();
+    let cmp = format!("cmp_r4{}", &Uuid::new_v4().simple().to_string()[..8]);
+    assert_eq!(
+        post(&c, GATEWAY, &tx(Uuid::new_v4(), &cmp, "cargo", "10.00"))
+            .await
+            .0,
+        202
+    );
+    let balance = format!("{GATEWAY}/v1/companies/{cmp}/balance");
+    let seen = Instant::now();
+    while c.get(&balance).send().await.unwrap().status() != 200 {
+        assert!(
+            seen.elapsed() < Duration::from_secs(10),
+            "cargo never became visible"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (primary, _) = topology().await;
     let mut undo = Undo::default();
     undo.push(move || {
@@ -377,6 +395,17 @@ async fn r4_primary_failover_under_load() {
     let lg = loadgen(500, 40);
     tokio::time::sleep(Duration::from_secs(10)).await;
     sh(&format!("docker kill {}", container(primary)));
+    let start = Instant::now();
+    let mut fails = Vec::new();
+    while start.elapsed() < Duration::from_secs(15) {
+        let r = c.get(&balance).timeout(Duration::from_secs(3)).send().await;
+        match r.map(|r| r.status().as_u16()) {
+            Ok(200) => {}
+            other => fails.push(format!("{:?} at {:?}", other.ok(), start.elapsed())),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fails.is_empty(), "reads failed during failover: {fails:?}");
     loadgen_ok(lg);
     let (now, _) = topology().await;
     assert_ne!(now, primary, "a replica was promoted");

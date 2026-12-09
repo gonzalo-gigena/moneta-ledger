@@ -8,6 +8,8 @@ Full design: [`docs/PLAN.md`](docs/PLAN.md) (how it works), [`docs/CONTRACTS.md`
 
 ## How it works
 
+![Architecture: producers → http → Kafka → processors → Postgres primary + 4 sync replicas; dispersions → Accounts/Payments APIs](docs/architecture.svg)
+
 One binary that runs in different roles:
 
 | Role | Job |
@@ -25,6 +27,7 @@ Needs Rust ≥ 1.88 and Docker (about 5 GB of RAM for the stack).
 ```sh
 docker compose up -d --build        # Postgres (Patroni, 1 primary + 4 replicas) + HAProxy + Kafka ×3
 cargo build --release
+set -a; . deploy/local.env; set +a    # connection settings for the compose stack
 B=target/release/moneta
 $B migrate
 $B fake-apis &                                  # :9100
@@ -35,7 +38,11 @@ $B dispersions --metrics-addr 127.0.0.1:9203 &
 curl -s localhost:8080/readyz -o /dev/null -w '%{http_code}\n'   # 200 when ready
 ```
 
-The defaults point at the compose ports. Every flag is also an env var (see `--help`).
+Connection settings have no defaults, so a deploy missing one fails at start instead of reaching a local stack. Every flag is also an env var (see `--help`); `deploy/local.env` holds the compose values, and the chaos tests expect it loaded too.
+
+**Database users.** In production each role logs in as its own user in the group role from `migrations/0002_roles.sql` (`moneta_processor`, `moneta_dispersions`, `moneta_gateway`); only `migrate` uses the owner. Size pools with `DB_POOL_MAX` (PLAN §4).
+
+**TLS.** Postgres: add `?sslmode=verify-full` (and `sslrootcert=…`) to `DATABASE_URL` / `REPLICA_URLS`. Kafka: any `RDKAFKA_*` env var is passed to librdkafka as a property, e.g. `RDKAFKA_SECURITY_PROTOCOL=SASL_SSL`, `RDKAFKA_SASL_MECHANISM=SCRAM-SHA-512`, `RDKAFKA_SASL_USERNAME`, `RDKAFKA_SASL_PASSWORD`.
 
 Try it:
 
@@ -53,11 +60,14 @@ curl -s localhost:8080/v1/companies/cmp_demo/balance
 ```sh
 cargo test                                        # unit + property tests, no infrastructure needed
 cargo test --test db -- --ignored                 # needs Postgres from the compose stack
-cargo test --release --test e2e -- --ignored      # needs the full stack running (see above)
+scripts/stack.sh                                  # full stack + every role (or the manual steps above); `scripts/stack.sh down` stops it
+cargo test --release --test e2e -- --ignored      # needs the full stack running
 cargo build --release --examples && \
   cargo test --release --test chaos -- --ignored --test-threads=1   # kills and pauses parts of the stack
 cargo run --release --example loadgen -- 1000 30  # 1000 tx/s for 30 s, then checks the ledger
 ```
+
+CI runs unit, property and database tests on every PR to `main`, and the end-to-end, Kafka-dependent database and chaos suites nightly against the full stack (`.github/workflows/nightly.yml`).
 
 The load generator writes latency samples to `loadgen-out/latency.csv` and a p50/p95/p99 chart to `loadgen-out/latency.svg`.
 
@@ -75,3 +85,36 @@ On one laptop running the whole stack, 1 000 tx/s gave a balance-visible p95 of 
 - **Payouts fetch the bank account first, then create the payout.** The idempotency key is tied to the dispersion, so it can never pay twice. A failed payout restores the money, and a payout still `en_proceso` keeps being polled instead of being guessed.
 
 Known limits (single primary, one consumer per company, no auth) are listed in `docs/PLAN.md` §11.
+
+## Runbook
+
+Alerts live in `deploy/alerts.yml`. `psql` below means the primary (`$DATABASE_URL`).
+
+**PartitionHalted** (poison message). The partition stopped at the bad offset; everything before it is committed and nothing after it is applied. Its companies' refunds answer `en_proceso`.
+1. Find it: the processor logs `PARTITION HALTED` with `partition`, `offset` and the reason.
+2. Read the message: `kafka-console-consumer.sh --topic ledger.commands --partition P --offset O --max-messages 1`.
+3. Fix the cause (deploy a fix and restart the owner) if the message is valid. Only if it can never be applied, skip it: the producer already got a 202 for it, so record it first (ticket with the payload), then `UPDATE partition_state SET next_offset = O + 1 WHERE partition = P;` The owner's next lease renewal fails, it lets go, and a processor resumes at `O + 1`.
+4. Kafka keeps messages 7 days; `PartitionHaltedNearRetention` pages at 3.
+
+**PartitionBacklogStuck / PartitionUnowned / NoProcessors.** Messages are waiting and the stored offset is not moving.
+1. `SELECT partition, next_offset, owner, lease_until, now() FROM partition_state WHERE partition = P;`
+2. No live lease: check that processors are running and can reach Postgres and Kafka. A new owner claims an expired lease within about 15 s.
+3. Live lease but no progress: the owner's logs show `batch failed; dropping cache and re-assigning` in a loop. A constraint or missing-partition error repeats forever; fix it (for example `SELECT partman.run_maintenance();` if a monthly ledger partition is missing) or treat it as poison above.
+
+**PayoutManualReview** (PLAN A12). A payout was not found at the Payments API and the identical re-send was rejected. The money stays reserved; the worker keeps asking the Payments API (every 5 min up to 6 h).
+1. `SELECT * FROM payouts WHERE dispersion_id = '…';` and look the idempotency key up with the Payments provider.
+2. Paid: nothing to do, the next check resolves it `pagada`. Not paid and never will be: tell the provider's support, then resolve it `fallida` by hand only after confirming no money left.
+
+**PayoutStuckEnProceso / PayoutFailures.** Check the Payments API status for the key; failures restore the money and carry it to the next dispersion automatically.
+
+**WalArchiveFailing / BackupStale / backup job.** `SELECT * FROM pg_stat_archiver;` on the primary shows the failing segment; the archive retries on its own, so fix storage access (credentials, bucket, disk). The `backup` job logs `backup ok` once a day and `BACKUP FAILED` (retried in 10 min) otherwise; after each success it writes `moneta_backup_last_success_timestamp_seconds` to `BACKUP_METRICS_FILE` (point it at node_exporter's textfile directory). `BackupStale` pages when that is older than 26 h or missing: read the job's log for the WAL-G error, then `wal-g backup-list` to see the last good backup.
+
+**Enabling archiving on an existing cluster.** `archive_mode` needs a restart; a cluster bootstrapped before WAL-G was added has it off.
+1. Install WAL-G and its storage env (`WALG_*`, credentials) on every node (the `moneta-patroni` image has both).
+2. `patronictl -c /etc/patroni.yml edit-config` and add under `postgresql.parameters`: `archive_mode: "on"`, `archive_command: "wal-g wal-push %p"`, `archive_timeout: 60`.
+3. `patronictl -c /etc/patroni.yml restart <cluster>` (rolling; `patronictl list` shows `Pending restart` until done).
+4. Check: `SHOW archive_mode;` is `on` and `pg_stat_archiver.archived_count` rises within a minute. Then take a first base backup (`backup.sh`, or `wal-g backup-push` once) so point-in-time recovery has a starting point.
+
+**Restore.** Drill monthly: `docker compose run --rm --no-deps --entrypoint restore-drill.sh backup` prints the restored row count and latest `procesada_en`. A real restore runs the same steps into the new cluster's data directory, with `recovery_target_time` set if needed. Then processors resume from the restored `partition_state.next_offset` and replay the rest from Kafka (7 days), and payouts in flight are reconciled by GET.
+
+**Primary failover.** Patroni promotes a replica; processors pause 10–30 s. Reads keep answering, fenced at the last WAL position the gateway saw (`moneta_read_lsn_fallback_total` rises during the window).

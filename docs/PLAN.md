@@ -24,32 +24,7 @@ Revision 6. History: rev 2 first senior review (§13), rev 3–4 product decisio
 
 ## 2. Architecture
 
-```
-               Producer service
-                     │ HTTPS JSON (POST /v1/transactions[/lote])
-                     ▼
-        ┌──────────────────────────┐   GET balance / dispersions / report
-        │ moneta http (N stateless)│◄──────────────────────────────── clients
-        │  validate → partition →  │
-        │  produce(acks=all)       │─────────── LSN-fenced reads ─┐
-        │  refund waiter           │◄──┐                          ▼
-        └───────────┬──────────────┘   │   ┌──────────────────────────────────┐
-                    │                  │   │ primary ── ANY 3 remote_apply ──► r1 r2 r3 r4 │
-                    ▼                  │   │ (all writes)                      │
-   Kafka  ledger.commands (64 parts) ──┼──►└──────────────▲───────────────────┘
-          ledger.refund-decisions ─────┘                  │ lock partition row → insert ledger
-                    │                                     │ rows → upsert buckets → offset
-                    ▼                                     │
-        ┌──────────────────────────┐                      │
-        │ moneta processor (M)     │──────────────────────┘
-        └──────────────────────────┘
-                    ▲ corte / dispersion_resuelta
-        ┌───────────┴──────────────┐ 1. GET bank-account  ┌──────────────────┐
-        │ moneta dispersions (K)   │─────────────────────►│ Accounts API     │
-        │  01:00 cutoff trigger    │ 2. POST/GET payouts  ├──────────────────┤
-        │  payout worker           │─────────────────────►│ Payments API     │
-        └──────────────────────────┘                      └──────────────────┘
-```
+![Architecture: producers → http → Kafka → processors → Postgres primary + 4 sync replicas; dispersions → Accounts/Payments APIs](architecture.svg)
 
 ## 3. Flows
 
@@ -193,7 +168,7 @@ fase=pendiente:
 fase=enviada:
   GET /payouts/{key}: ok→pagada | error→fallida | en_proceso→backoff (alert 6 h)
                       no_encontrado → re-POST stored body byte-for-byte (intentos+=1)
-                                      → 400/422 → resolve(fallida, payout_rechazado) + alert
+                                      → 400/422 → stays reserved for manual review + page (A12)
 resolve(r): lock-first UPDATE resolucion_publicada=r WHERE IS NULL; COMMIT; produce (acks=all).
 ```
 
@@ -236,6 +211,7 @@ Read role: `plan_cache_mode = force_custom_plan`.
 | Postgres | 1 primary (all writes) + 4 synchronous replicas (reads, ANY 3) |
 | Processors | ≥ 4, scale to 16 (auto-rebalanced, §3.3) |
 | Partition consumer target | ≥ 20 000 tx/s, lag < 200 ms during a single-company 5× burst |
+| Postgres connections | Each node allows 300 (`max_connections`). Primary: Σ processors × pool + Σ gateways × pool + dispersions × pool; each replica: Σ gateways × pool. Defaults (`DB_POOL_MAX` overrides): processor 80, gateway 32, dispersions 16. A processor holds about one connection per owned partition, so size it `ceil(64 / processors) + 8` (16 processors → 12; 4 → 24). Example: 4 processors × 24 + 4 gateways × 32 + 2 × 16 = 256 on the primary. |
 | Alerts | partition lag > 300 ms; p95 commit per partition > 40 ms; refund 202 rate > 0.1 %; payout `en_proceso` > 6 h; halted partition (and > 3 days); < 2 future ledger partitions |
 
 ## 5. Schema
@@ -359,7 +335,7 @@ p95 margin is thin; kept by M2 settings and the 40 ms commit alert. S11 records 
 | Processor crash / commit outcome unknown | Cache dropped; new owner (≤ 15 s) resumes at stored offset; deterministic replay. |
 | Zombie processor | Locks partition row, sees `owner ≠ me` (per-process UUID) or moved offset → rollback. |
 | Stored offset outside Kafka retention | `auto.offset.reset=error` → halt + alert; never skipped. |
-| Primary down | Patroni promotes an in-quorum replica (has every commit). Processors pause ~10–30 s; reads continue. |
+| Primary down | Patroni promotes an in-quorum replica (has every commit). Processors pause ~10–30 s; reads continue, fenced at the last WAL position the gateway saw (the primary is asked with a 250 ms bound, `moneta_read_lsn_fallback_total`). |
 | One replica dead or slow | ANY 3 of 4 → commits unaffected; fence keeps it from serving stale reads. |
 | Two replicas down | Commits stall ≤ `wal_sender_timeout` + `loop_wait` (~5 s) until Patroni shrinks the quorum (A10). |
 | Replay-conflict cancel | Read retried once, then primary. |
@@ -382,7 +358,13 @@ p95 margin is thin; kept by M2 settings and the 40 ms commit alert. S11 records 
 | A7 | Refund undecided at 950 ms → 202 `en_proceso`. | Confirmed |
 | A8 | Producer stops retrying after 7 days. | Confirmed |
 | A9 | Debits reduce the next payout immediately. | Confirmed |
-| A10 | Losing 2 of 4 replicas at once can stall writes ~5 s until Patroni shrinks the quorum. | **open** |
+| A10 | Losing 2 of 4 replicas at once can stall writes ~5 s until Patroni shrinks the quorum. Accepted: a short write stall beats an async commit. | Assumed (2026-12-08) |
+| A11 | **Payments API contract.** Idempotency keys (`dispersion_id`) are honoured for at least 35 days. `GET /payouts/{key}` may lag a POST that is in flight, so `no_encontrado` is not proof the key was never paid. | Assumed (2026-12-08), to confirm with the provider |
+| A12 | Because of A11, a stored-body re-POST rejected with 400/422 after `no_encontrado` is **not** resolved `fallida` and carried forward (that could pay twice). The money stays reserved, the payout stays `enviada` on a slow GET loop (5 min → 6 h), and `PayoutManualReview` pages. An operator settles it against the Payments API. A *first* POST rejected with 400/422 still reconciles with GET, as before. | Assumed (2026-12-08) |
+| A13 | **All dates are UTC.** "Available on day D" means the UTC date D. The cutoff for D runs at D 01:00 UTC every calendar day: no bank-holiday or SPEI calendar (a holiday payout is left to the Payments API to queue). The processor ignores a `corte` whose log time is before `fecha 01:00Z`, so a fast-clocked dispersions instance cannot close a day early. | Assumed (2026-12-08) |
+| A14 | **Recovery targets.** RPO = 0 for acknowledged writes while Kafka still holds them (7-day retention): Postgres can be rebuilt by replaying from the stored offsets. RTO ≤ 1 h. Backups: WAL-G in the Patroni image archives every WAL segment (`archive_timeout` 60 s) and a `backup` job takes a daily base backup of the primary over the replication protocol, keeping 7 full backups; PITR covers that window. Storage is any WAL-G backend (S3/GCS/Azure in production, a shared volume locally); `restore-drill.sh` restores the latest backup + WAL into a scratch directory. A restore older than Kafka retention loses what is not in the backups. After a restore, payouts already sent are reconciled by GET (A11, A12), never re-sent blindly. | Built (2026-12-08); RPO/RTO assumed |
+| A16 | **Database roles.** Migration 0002 creates `moneta_processor`, `moneta_dispersions` and `moneta_gateway` (NOLOGIN) with only the grants each role needs; deploy creates one login user per process role in the matching group. `migrate` runs as the owner. `fake-apis` is a cargo feature left out of the production image. | Built (2026-12-08) |
+| A15 | **No authentication for now.** The gateway, Kafka and Postgres are reachable only from a trusted private network. Anyone on that network can post transactions, read every company, and write internal `corte`/`dispersion_resuelta` messages to Kafka. Revisit before any untrusted client or shared network. | Assumed (2026-12-08) |
 
 ## 9. Code layout (single crate)
 
@@ -433,7 +415,7 @@ Parallelism: S2 ∥ S3 → S4 → S5 ∥ S6 ∥ S9; S7 after S6; S8 after S4+S6;
 - One company = one partition consumer (≥ 20 k/s); refunds' ordering forbids splitting.
 - One write primary; past its capacity, shard by partition (every write txn already stays inside one partition).
 - Balance top-1 merges one row per monthly partition; archive beyond ~36 months.
-- No authN/Z (internal mTLS mesh assumed).
+- No authN/Z: trusted private network assumed (A15).
 
 ## 13. Review 1 log (rev 2)
 All 24 findings accepted (payouts latch, debits to earliest open, no clock rules, sync replica, lag metric, A7, immutable partitioning, keyset report, dedup retention, no consumer groups, 01:00 trigger, stored POST body, canonical hash, short producer timeout, ascending catch-up, invariants, step models).
@@ -478,4 +460,4 @@ A1–A9 confirmed; UUID ids; lock before every write; arrival order in batches; 
 | I5 | Replica fence is `pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= $lsn`. | A replica promoted by Patroni is skipped (it is reached through the primary pool). |
 | I6 | Carry `at_seq`: omitida → company seq + 1; fallida → seq of the reverse row. Report totals for `proyectada` are summed from the rows ≤ snapshot (one A + one B aggregate per chain member); closed dispersions use the stored amount. Resuming a closed dispersion with a snapshot ≠ `hasta_seq` (it closed since) → 422 `cursor_invalido`. | `Σ csv == X-Monto-Total` holds for every snapshot, including a resume after a corte carried something in. |
 | I7 | `/readyz` = Kafka metadata only. | librdkafka reports no position before the first message; a decision missed during start-up is still answered by the fenced lookup. |
-| I8 | Poison mid-batch commits the prefix and halts **at** the poison offset; operator skips by moving `next_offset` (README runbook). | Smallest halted window; no message silently skipped. |
+| I8 | Poison mid-batch commits the prefix and halts **at** the poison offset; operator skips by moving `next_offset` (README "Runbook"). | Smallest halted window; no message silently skipped. |

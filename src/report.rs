@@ -198,10 +198,18 @@ async fn snapshot(
             d.prev_fecha,
             d.prev_hasta_seq,
         ));
+        // TESTING §10 decision 3: an unpaid dispersion (omitida/fallida) pays nothing; flattening
+        // re-pointed what was carried through it, so its header is the rows it lists.
+        let (monto, transacciones) = if matches!(d.estado, EstadoDsp::Omitida | EstadoDsp::Fallida)
+        {
+            totals(app, &company, &chain, &lsn).await?
+        } else {
+            (d.monto, d.transacciones)
+        };
         return Ok(Snapshot {
             estado,
-            monto: d.monto,
-            transacciones: d.transacciones,
+            monto,
+            transacciones,
             hwm: h,
             chain,
             lsn,
@@ -209,10 +217,20 @@ async fn snapshot(
     }
 
     // proyectada: totals are recomputed from rows ≤ hwm so they always match the stream.
+    // TESTING §10 decision 2: a fresh snapshot includes every carry, also one from an `omitida`
+    // (at_seq = seq + 1, past hwm until the company's next row). A resumed download cannot tell
+    // whether such a carry existed when it started, so it must restart.
     let hwm = resume_hwm.unwrap_or(latest.unwrap_or(0));
     for r in &carried {
         let at_seq: i64 = r.get(15);
-        if at_seq <= hwm {
+        if resume_hwm.is_some() && at_seq > hwm {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cursor_invalido",
+                "snapshot superseded (a dispersion was carried in since); restart the download",
+            ));
+        }
+        {
             let s = dsp_from_row(r)?;
             chain.push(Seg::bounded(
                 s.dispersion_id,
