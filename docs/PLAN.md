@@ -359,7 +359,7 @@ p95 margin is thin; kept by M2 settings and the 40 ms commit alert. S11 records 
 | Processor crash / commit outcome unknown | Cache dropped; new owner (≤ 15 s) resumes at stored offset; deterministic replay. |
 | Zombie processor | Locks partition row, sees `owner ≠ me` (per-process UUID) or moved offset → rollback. |
 | Stored offset outside Kafka retention | `auto.offset.reset=error` → halt + alert; never skipped. |
-| Primary down | Patroni promotes an in-quorum replica (has every commit). Processors pause ~10–30 s; reads continue. |
+| Primary down | Patroni promotes an in-quorum replica (has every commit). Processors pause ~10–30 s; reads continue, fenced at the last WAL position the gateway saw (the primary is asked with a 250 ms bound, `moneta_read_lsn_fallback_total`). |
 | One replica dead or slow | ANY 3 of 4 → commits unaffected; fence keeps it from serving stale reads. |
 | Two replicas down | Commits stall ≤ `wal_sender_timeout` + `loop_wait` (~5 s) until Patroni shrinks the quorum (A10). |
 | Replay-conflict cancel | Read retried once, then primary. |

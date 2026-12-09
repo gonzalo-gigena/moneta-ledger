@@ -20,6 +20,8 @@ use crate::model::{EstadoDsp, EstadoTx};
 const REPLICA_FENCE_TIMEOUT: Duration = Duration::from_millis(150);
 /// A replica that failed the fence in time is skipped for this long.
 const REPLICA_BACKOFF: Duration = Duration::from_secs(5);
+/// Bound on asking the primary for its WAL position; past it the last position seen is used.
+const PRIMARY_LSN_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct Db {
     pub primary: PgPool,
@@ -27,6 +29,8 @@ pub struct Db {
     /// Per replica: unix millis until which it is skipped (0 = healthy).
     skip_until: Vec<AtomicU64>,
     rr: AtomicUsize,
+    /// Last WAL position read from the primary: the fence while the primary is unreachable.
+    last_lsn: std::sync::Mutex<Option<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -58,6 +62,7 @@ impl Db {
             replicas: r,
             skip_until,
             rr: AtomicUsize::new(0),
+            last_lsn: std::sync::Mutex::new(None),
         })
     }
 
@@ -128,14 +133,39 @@ impl Db {
         Ok(f(self.primary.acquire().await?).await?)
     }
 
-    /// `read_at` with a fresh fence.
+    /// `read_at` with a fresh fence. If the primary does not answer within PRIMARY_LSN_TIMEOUT
+    /// (failover), the fence is the last position seen: every commit acknowledged before then
+    /// is on the replicas (`remote_apply`), and no new commit can be acknowledged with no primary.
+    // ponytail: two windows can miss a commit: one acked by a freshly promoted primary before this
+    // gateway reaches it, and one acked while the primary answers slower than 250 ms. A cluster-wide
+    // LSN source (e.g. a poller shared by all gateways) would close both.
     pub async fn read<T, F, Fut>(&self, f: F) -> Result<T>
     where
         F: Fn(PoolConnection<Postgres>) -> Fut,
         Fut: Future<Output = sqlx::Result<T>>,
     {
-        let lsn = self.current_lsn().await?;
+        let lsn = match tokio::time::timeout(PRIMARY_LSN_TIMEOUT, self.current_lsn()).await {
+            Ok(Ok(lsn)) => {
+                *self.last_lsn.lock().expect("poisoned") = Some(lsn.clone());
+                lsn
+            }
+            Ok(Err(e)) => self.fallback_lsn(&e.to_string())?,
+            Err(_) => self.fallback_lsn("timed out")?,
+        };
         self.read_at(&lsn, f).await
+    }
+
+    fn fallback_lsn(&self, why: &str) -> Result<String> {
+        metrics::counter!("moneta_read_lsn_fallback_total").increment(1);
+        tracing::warn!(
+            why,
+            "primary WAL position unavailable; fencing at the last one seen"
+        );
+        self.last_lsn
+            .lock()
+            .expect("poisoned")
+            .clone()
+            .context("primary unreachable and no WAL position seen yet")
     }
 }
 
