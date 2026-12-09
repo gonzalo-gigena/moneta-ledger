@@ -28,6 +28,10 @@ groups:
       - alert: PayoutFailures
         expr: increase(moneta_payout_fallida_total[1h]) > 0
         annotations: { summary: "Dispersions failed (money restored and carried forward)" }
+      - alert: PayoutManualReview
+        expr: increase(moneta_payout_revision_manual_total[1h]) > 0
+        labels: { severity: page }
+        annotations: { summary: "Payout not found then rejected on re-POST; money held reserved until an operator checks the Payments API (PLAN A12)" }
       - alert: TransactionIdConflict
         expr: increase(moneta_conflictos_total[15m]) > 0
         annotations: { summary: "Producer reused a transaction_id with a different payload (see table conflictos)" }

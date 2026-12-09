@@ -385,9 +385,11 @@ fn corte(
     t: DateTime<Utc>,
     fx: &mut Vec<Effect>,
 ) -> Result<(), Poison> {
-    if m.fecha > ctx.log_ts.date_naive() {
+    // The cutoff for `fecha` is 01:00 UTC that day (A13); judged by log time, never a clock.
+    let due = m.fecha.and_hms_opt(1, 0, 0).expect("time").and_utc();
+    if ctx.log_ts < due {
         // A sender with a fast clock (TESTING §10.1 option b): ignore it so the partition keeps
-        // moving; a correct sender re-emits this corte once its date has arrived.
+        // moving; a correct sender re-emits this corte once its cutoff has arrived.
         metrics::counter!("moneta_corte_future_ignored_total").increment(1);
         tracing::warn!(fecha = %m.fecha, log_date = %ctx.log_ts.date_naive(), "ignoring corte dated after its log date");
         return Ok(());
@@ -914,6 +916,28 @@ mod tests {
         assert!(fx.is_empty());
         assert_eq!(r.p.cerrado_hasta, d("2026-11-30"));
         assert_eq!(r.p.companies["cmp_a"].buckets[&day].monto, 500);
+    }
+
+    #[test]
+    fn corte_before_its_01_00_is_ignored() {
+        let day = d("2026-12-01");
+        let mut r = Run::new(d("2026-11-30"));
+        let early = DateTime::parse_from_rfc3339("2026-12-01T00:59:59.999Z")
+            .unwrap()
+            .to_utc();
+        r.go(tx(1, "cmp_a", Tipo::Cargo, 500, day, early), early)
+            .unwrap();
+        r.go(corte_cmd(day, early), early).unwrap();
+        assert_eq!(
+            r.p.cerrado_hasta,
+            d("2026-11-30"),
+            "00:59 must not close the 01:00 cutoff"
+        );
+        let on_time = DateTime::parse_from_rfc3339("2026-12-01T01:00:00Z")
+            .unwrap()
+            .to_utc();
+        r.go(corte_cmd(day, on_time), on_time).unwrap();
+        assert_eq!(r.p.cerrado_hasta, day);
     }
 
     #[test]

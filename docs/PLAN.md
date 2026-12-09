@@ -193,7 +193,7 @@ fase=pendiente:
 fase=enviada:
   GET /payouts/{key}: ok→pagada | error→fallida | en_proceso→backoff (alert 6 h)
                       no_encontrado → re-POST stored body byte-for-byte (intentos+=1)
-                                      → 400/422 → resolve(fallida, payout_rechazado) + alert
+                                      → 400/422 → stays reserved for manual review + page (A12)
 resolve(r): lock-first UPDATE resolucion_publicada=r WHERE IS NULL; COMMIT; produce (acks=all).
 ```
 
@@ -382,7 +382,12 @@ p95 margin is thin; kept by M2 settings and the 40 ms commit alert. S11 records 
 | A7 | Refund undecided at 950 ms → 202 `en_proceso`. | Confirmed |
 | A8 | Producer stops retrying after 7 days. | Confirmed |
 | A9 | Debits reduce the next payout immediately. | Confirmed |
-| A10 | Losing 2 of 4 replicas at once can stall writes ~5 s until Patroni shrinks the quorum. | **open** |
+| A10 | Losing 2 of 4 replicas at once can stall writes ~5 s until Patroni shrinks the quorum. Accepted: a short write stall beats an async commit. | Assumed (2026-12-08) |
+| A11 | **Payments API contract.** Idempotency keys (`dispersion_id`) are honoured for at least 35 days. `GET /payouts/{key}` may lag a POST that is in flight, so `no_encontrado` is not proof the key was never paid. | Assumed (2026-12-08), to confirm with the provider |
+| A12 | Because of A11, a stored-body re-POST rejected with 400/422 after `no_encontrado` is **not** resolved `fallida` and carried forward (that could pay twice). The money stays reserved, the payout stays `enviada` on a slow GET loop (5 min → 6 h), and `PayoutManualReview` pages. An operator settles it against the Payments API. A *first* POST rejected with 400/422 still reconciles with GET, as before. | Assumed (2026-12-08) |
+| A13 | **All dates are UTC.** "Available on day D" means the UTC date D. The cutoff for D runs at D 01:00 UTC every calendar day: no bank-holiday or SPEI calendar (a holiday payout is left to the Payments API to queue). The processor ignores a `corte` whose log time is before `fecha 01:00Z`, so a fast-clocked dispersions instance cannot close a day early. | Assumed (2026-12-08) |
+| A14 | **Recovery targets.** RPO = 0 for acknowledged writes while Kafka still holds them (7-day retention): Postgres can be rebuilt by replaying from the stored offsets. RTO ≤ 1 h. Backups with PITR (pgBackRest or WAL-G) are needed before production; a restore older than Kafka retention loses data. After a restore, payouts already sent are reconciled by GET (A11, A12), never re-sent blindly. | Assumed (2026-12-08), backups not built |
+| A15 | **No authentication for now.** The gateway, Kafka and Postgres are reachable only from a trusted private network. Anyone on that network can post transactions, read every company, and write internal `corte`/`dispersion_resuelta` messages to Kafka. Revisit before any untrusted client or shared network. | Assumed (2026-12-08) |
 
 ## 9. Code layout (single crate)
 
@@ -433,7 +438,7 @@ Parallelism: S2 ∥ S3 → S4 → S5 ∥ S6 ∥ S9; S7 after S6; S8 after S4+S6;
 - One company = one partition consumer (≥ 20 k/s); refunds' ordering forbids splitting.
 - One write primary; past its capacity, shard by partition (every write txn already stays inside one partition).
 - Balance top-1 merges one row per monthly partition; archive beyond ~36 months.
-- No authN/Z (internal mTLS mesh assumed).
+- No authN/Z: trusted private network assumed (A15).
 
 ## 13. Review 1 log (rev 2)
 All 24 findings accepted (payouts latch, debits to earliest open, no clock rules, sync replica, lag metric, A7, immutable partitioning, keyset report, dedup retention, no consumer groups, 01:00 trigger, stored POST body, canonical hash, short producer timeout, ascending catch-up, invariants, step models).

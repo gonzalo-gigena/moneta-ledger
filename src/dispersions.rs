@@ -687,9 +687,18 @@ impl Worker {
                         .await
                     }
                     Post::Rejected(s) => {
-                        tracing::error!(dispersion_id = %c.dispersion_id, status = s, "ALERT payout rejected on re-POST");
-                        self.resolve(c, Resultado::Fallida, None, Some("payout_rechazado".into()))
-                            .await
+                        // A12: "not found, then rejected" does not prove it was never paid, so the
+                        // money stays reserved (no `fallida`, no carry) until an operator resolves it.
+                        // Kept on a slow GET loop: a payout that shows up later still resolves `pagada`.
+                        tracing::error!(dispersion_id = %c.dispersion_id, status = s, "ALERT payout rejected on re-POST: manual review");
+                        metrics::counter!("moneta_payout_revision_manual_total").increment(1);
+                        self.backoff(
+                            c,
+                            Duration::from_secs(300),
+                            Duration::from_secs(6 * 3600),
+                            &format!("payout_rechazado {s}: revision_manual"),
+                        )
+                        .await
                     }
                     Post::Unknown(e) => {
                         self.backoff(

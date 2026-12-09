@@ -339,7 +339,7 @@ Cluster: 3 brokers, `replication.factor=3`, `min.insync.replicas=2`, `unclean.le
 | Key | `company_id` |
 | Partition | **set explicitly by our producers**: `xxh3_64(company_id) % 64` — not Kafka's default partitioner. Immutable: changing it requires an offline migration. |
 | Retention | 7 days (replay window); ledger truth lives in Postgres. Consumers use `auto.offset.reset=error`: a stored offset outside retention halts the partition, never skips. |
-| Timestamps | `message.timestamp.type=LogAppendTime`; the processor derives `procesada_en` from it and rejects a `corte` whose `fecha` is after the log date. |
+| Timestamps | `message.timestamp.type=LogAppendTime`; the processor derives `procesada_en` from it and ignores a `corte` whose log time is before `fecha` 01:00 UTC (PLAN A13). |
 | Producer | `enable.idempotence=true`, `acks=all`, `linger.ms=1`, `compression.type=lz4`, `message.timeout.ms=500` (gateway) |
 | Encoding | JSON, `v` = schema version; unknown `v` → processor halts that partition and alerts (never skips) |
 
@@ -427,7 +427,7 @@ Validation of the 200 body:
 |---|---|
 | 2xx `estado: ok` | resolve `pagada` (store `payout_id`) |
 | 2xx `estado: error` | resolve `fallida` (`payout_error: <motivo>`) |
-| timeout / 5xx / connection error / unparseable / 4xx | **unknown** → reconcile with GET (never re-POST blindly). If GET says `no_encontrado` and the stored-body re-POST returns 400/422 again → `fallida` (`payout_rechazado`) + alert. |
+| timeout / 5xx / connection error / unparseable / 4xx | **unknown** → reconcile with GET (never re-POST blindly). If GET says `no_encontrado` and the stored-body re-POST returns 400/422 → stays `enviada` with the money reserved, slow GET loop, `PayoutManualReview` page (PLAN A12). Never `fallida`, never carried. |
 
 ### `GET /payouts/{idempotency_key}` — timeout 5 s, backoff 2 s → 5 min
 

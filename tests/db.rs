@@ -1100,7 +1100,13 @@ mod payouts {
         );
         assert_eq!(
             st("cmp_recrej").await,
-            resolved("enviada", 2, "fallida", Some("payout_rechazado"), None)
+            pending(
+                "enviada",
+                2,
+                1,
+                Some("payout_rechazado 422: revision_manual")
+            ),
+            "a rejected re-POST is parked for manual review, never failed and carried"
         );
         let stored: String =
             sqlx::query_scalar("SELECT request_body FROM payouts WHERE dispersion_id=$1")
