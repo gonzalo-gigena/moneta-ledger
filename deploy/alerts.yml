@@ -63,6 +63,12 @@ groups:
         for: 10m
         labels: { severity: page }
         annotations: { summary: "WAL archiving to backup storage keeps failing: point-in-time recovery is falling behind and WAL piles up on the primary — see README runbook" }
+      - alert: BackupStale
+        # Written by deploy/patroni/backup.sh (BACKUP_METRICS_FILE); daily job, so 26 h = one missed run + slack.
+        expr: time() - max(moneta_backup_last_success_timestamp_seconds) > 26 * 3600 or absent(moneta_backup_last_success_timestamp_seconds)
+        for: 10m
+        labels: { severity: page }
+        annotations: { summary: "No successful base backup in 26 h (or the backup metric is missing): point-in-time recovery window is not advancing — see README runbook" }
       - alert: FewFutureLedgerPartitions
         expr: min(moneta_ledger_future_partitions) < 2
         annotations: { summary: "pg_partman has fewer than 2 future monthly partitions of transactions" }

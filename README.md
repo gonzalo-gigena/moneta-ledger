@@ -105,7 +105,13 @@ Alerts live in `deploy/alerts.yml`. `psql` below means the primary (`$DATABASE_U
 
 **PayoutStuckEnProceso / PayoutFailures.** Check the Payments API status for the key; failures restore the money and carry it to the next dispersion automatically.
 
-**WalArchiveFailing / backup job.** `SELECT * FROM pg_stat_archiver;` on the primary shows the failing segment; the archive retries on its own, so fix storage access (credentials, bucket, disk). The `backup` job logs `backup ok` once a day and `BACKUP FAILED` (retried in 10 min) otherwise: alert on that log line in your log pipeline.
+**WalArchiveFailing / BackupStale / backup job.** `SELECT * FROM pg_stat_archiver;` on the primary shows the failing segment; the archive retries on its own, so fix storage access (credentials, bucket, disk). The `backup` job logs `backup ok` once a day and `BACKUP FAILED` (retried in 10 min) otherwise; after each success it writes `moneta_backup_last_success_timestamp_seconds` to `BACKUP_METRICS_FILE` (point it at node_exporter's textfile directory). `BackupStale` pages when that is older than 26 h or missing: read the job's log for the WAL-G error, then `wal-g backup-list` to see the last good backup.
+
+**Enabling archiving on an existing cluster.** `archive_mode` needs a restart; a cluster bootstrapped before WAL-G was added has it off.
+1. Install WAL-G and its storage env (`WALG_*`, credentials) on every node (the `moneta-patroni` image has both).
+2. `patronictl -c /etc/patroni.yml edit-config` and add under `postgresql.parameters`: `archive_mode: "on"`, `archive_command: "wal-g wal-push %p"`, `archive_timeout: 60`.
+3. `patronictl -c /etc/patroni.yml restart <cluster>` (rolling; `patronictl list` shows `Pending restart` until done).
+4. Check: `SHOW archive_mode;` is `on` and `pg_stat_archiver.archived_count` rises within a minute. Then take a first base backup (`backup.sh`, or `wal-g backup-push` once) so point-in-time recovery has a starting point.
 
 **Restore.** Drill monthly: `docker compose run --rm --no-deps --entrypoint restore-drill.sh backup` prints the restored row count and latest `procesada_en`. A real restore runs the same steps into the new cluster's data directory, with `recovery_target_time` set if needed. Then processors resume from the restored `partition_state.next_offset` and replay the rest from Kafka (7 days), and payouts in flight are reconciled by GET.
 
