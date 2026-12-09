@@ -8,6 +8,8 @@ Full design: [`docs/PLAN.md`](docs/PLAN.md) (how it works), [`docs/CONTRACTS.md`
 
 ## How it works
 
+![Architecture: producers → http → Kafka → processors → Postgres primary + 4 sync replicas; dispersions → Accounts/Payments APIs](docs/architecture.svg)
+
 One binary that runs in different roles:
 
 | Role | Job |

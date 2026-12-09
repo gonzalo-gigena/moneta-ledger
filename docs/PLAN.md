@@ -24,32 +24,7 @@ Revision 6. History: rev 2 first senior review (§13), rev 3–4 product decisio
 
 ## 2. Architecture
 
-```
-               Producer service
-                     │ HTTPS JSON (POST /v1/transactions[/lote])
-                     ▼
-        ┌──────────────────────────┐   GET balance / dispersions / report
-        │ moneta http (N stateless)│◄──────────────────────────────── clients
-        │  validate → partition →  │
-        │  produce(acks=all)       │─────────── LSN-fenced reads ─┐
-        │  refund waiter           │◄──┐                          ▼
-        └───────────┬──────────────┘   │   ┌──────────────────────────────────┐
-                    │                  │   │ primary ── ANY 3 remote_apply ──► r1 r2 r3 r4 │
-                    ▼                  │   │ (all writes)                      │
-   Kafka  ledger.commands (64 parts) ──┼──►└──────────────▲───────────────────┘
-          ledger.refund-decisions ─────┘                  │ lock partition row → insert ledger
-                    │                                     │ rows → upsert buckets → offset
-                    ▼                                     │
-        ┌──────────────────────────┐                      │
-        │ moneta processor (M)     │──────────────────────┘
-        └──────────────────────────┘
-                    ▲ corte / dispersion_resuelta
-        ┌───────────┴──────────────┐ 1. GET bank-account  ┌──────────────────┐
-        │ moneta dispersions (K)   │─────────────────────►│ Accounts API     │
-        │  01:00 cutoff trigger    │ 2. POST/GET payouts  ├──────────────────┤
-        │  payout worker           │─────────────────────►│ Payments API     │
-        └──────────────────────────┘                      └──────────────────┘
-```
+![Architecture: producers → http → Kafka → processors → Postgres primary + 4 sync replicas; dispersions → Accounts/Payments APIs](architecture.svg)
 
 ## 3. Flows
 
