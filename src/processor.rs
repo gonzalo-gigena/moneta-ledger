@@ -28,6 +28,9 @@ use crate::model::{
 const BATCH_MAX: usize = 2_000;
 const BATCH_WINDOW: Duration = Duration::from_millis(5);
 const IDLE_RENEW: Duration = Duration::from_secs(5);
+/// Above this many cached companies the partition cache is dropped and rebuilt from SQL on demand.
+// ponytail: drop-all, not LRU; a hot partition past this pays one reload burst per overflow.
+const CACHE_MAX_COMPANIES: usize = 20_000;
 
 struct Shared {
     me: Uuid,
@@ -364,14 +367,14 @@ pub async fn apply_batch(
         .collect();
     work.known = db::load_known(&mut tx, &ids).await?;
     let mut need: Vec<String> = Vec::new();
-    let mut resolved: Vec<String> = Vec::new();
+    let mut resolved: Vec<(String, String)> = Vec::new(); // (company, dispersion)
     let mut max_corte = None;
     for m in &msgs {
         match &m.cmd {
             Command::Transaccion(t) => need.push(t.company_id.clone()),
             Command::DispersionResuelta(r) => {
                 need.push(r.company_id.clone());
-                resolved.push(r.dispersion_id.clone());
+                resolved.push((r.company_id.clone(), r.dispersion_id.clone()));
             }
             Command::Corte(c) => max_corte = max_corte.max(Some(c.fecha)),
         }
@@ -384,9 +387,19 @@ pub async fn apply_batch(
     need.retain(|c| !work.companies.contains_key(c));
     work.companies
         .extend(db::load_companies(&mut tx, &need).await?);
-    resolved.retain(|id| !work.companies.values().any(|c| c.closed.contains_key(id)));
-    if !resolved.is_empty() {
-        for d in db::load_dispersions(&mut tx, &resolved).await? {
+    // Resolutions are looked up by their company, not by scanning every cached one.
+    let missing: Vec<String> = resolved
+        .iter()
+        .filter(|(c, id)| {
+            !work
+                .companies
+                .get(c)
+                .is_some_and(|c| c.closed.contains_key(id))
+        })
+        .map(|(_, id)| id.clone())
+        .collect();
+    if !missing.is_empty() {
+        for d in db::load_dispersions(&mut tx, &missing).await? {
             if let Some(c) = work.companies.get_mut(&d.company_id)
                 && d.estado != crate::model::EstadoDsp::Proyectada
             {
@@ -452,7 +465,23 @@ pub async fn apply_batch(
         });
     }
     work.known.clear();
-    *cache = Some(work);
+    // Bound the cache: a resolved dispersion only matters to a redelivered resolution, which
+    // reloads it from SQL (above); past CACHE_MAX_COMPANIES the whole cache is rebuilt on demand.
+    for (c, id) in &resolved {
+        if let Some(c) = work.companies.get_mut(c)
+            && c.closed
+                .get(id)
+                .is_some_and(|d| d.estado != crate::model::EstadoDsp::Cerrada)
+        {
+            c.closed.remove(id);
+        }
+    }
+    if work.companies.len() > CACHE_MAX_COMPANIES {
+        metrics::counter!("moneta_partition_cache_dropped_total").increment(1);
+        *cache = None;
+    } else {
+        *cache = Some(work);
+    }
     Ok(Applied {
         halt: None,
         effects,
