@@ -794,7 +794,7 @@ mod tests {
     #[test]
     fn clabe() {
         assert!(valid_clabe("012180001234567899"));
-        assert!(!valid_clabe("012180001234567891")); // the challenge's example fails its check digit
+        assert!(!valid_clabe("012180001234567891"));
         assert!(!valid_clabe("01218000123456789"));
         assert!(!valid_clabe("01218000123456789a"));
     }

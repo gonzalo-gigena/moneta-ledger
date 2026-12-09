@@ -1,6 +1,6 @@
 # Moneta Ledger
 
-Tracks each company's balance from its transactions (`cargo`, `devolucion`, `contracargo`) and pays out a daily dispersion at 01:00 UTC. Built in Rust for the challenge in [`challenge.md`](challenge.md).
+Tracks each company's balance from its transactions (`cargo`, `devolucion`, `contracargo`) and pays out a daily dispersion at 01:00 UTC.
 
 **About the name.** Romans minted their coins in the temple of Juno *Moneta*, which is where the words *money* and *mint* come from. A *ledger* is the book of record where every movement of money is written down. The core of this system is an insert-only ledger, and every balance and dispersion is derived from it.
 
