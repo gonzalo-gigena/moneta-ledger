@@ -58,11 +58,14 @@ curl -s localhost:8080/v1/companies/cmp_demo/balance
 ```sh
 cargo test                                        # unit + property tests, no infrastructure needed
 cargo test --test db -- --ignored                 # needs Postgres from the compose stack
-cargo test --release --test e2e -- --ignored      # needs the full stack running (see above)
+scripts/stack.sh                                  # full stack + every role (or the manual steps above); `scripts/stack.sh down` stops it
+cargo test --release --test e2e -- --ignored      # needs the full stack running
 cargo build --release --examples && \
   cargo test --release --test chaos -- --ignored --test-threads=1   # kills and pauses parts of the stack
 cargo run --release --example loadgen -- 1000 30  # 1000 tx/s for 30 s, then checks the ledger
 ```
+
+CI runs unit, property and database tests on every PR to `main`, and the end-to-end, Kafka-dependent database and chaos suites nightly against the full stack (`.github/workflows/nightly.yml`).
 
 The load generator writes latency samples to `loadgen-out/latency.csv` and a p50/p95/p99 chart to `loadgen-out/latency.svg`.
 
